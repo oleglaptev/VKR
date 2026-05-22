@@ -31,3 +31,9 @@ razdel>=0.5.0                 # для razdel (разбиение на пред�
 
 # Клиент для Ollama (OpenAI-совместимый API)
 openai>=1.0.0                 # для работы с Ollama
+
+langchain
+langchain-community
+langchain-ollama
+langgraph
+chromadb

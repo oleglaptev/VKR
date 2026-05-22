@@ -455,151 +455,96 @@ class LLMQueue:
             del self.cache[req_id]
         return len(expired_ids)
 
-    async def process_queue(self, llm_answer_func):
-        """Background worker - обрабатывает запросы из очереди по одному"""
+    async def process_queue(self):
+        """Background worker - обрабатывает запросы через LangGraph-агента"""
         self.processing = True
+        # Импортируем граф лениво, чтобы избежать circular imports
+        from agent.graph import get_rag_graph
+
+        rag_graph = get_rag_graph()
 
         while self.processing:
             try:
+                # 1. Ждём запрос из очереди
                 try:
                     request = await asyncio.wait_for(self.queue.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     continue
 
-                print(f"[WORKER] Got request {request.id}: '{request.prompt[:50]}...'", flush=True)
-
+                print(f"[WORKER] Got request {request.id}: '{request.prompt[:50]}...' ", flush=True)
                 if request.cancelled:
-                    print(f"[WORKER] Request already cancelled", flush=True)
                     self.queue.task_done()
                     continue
 
                 request.status = "processing"
                 request.set_loop(asyncio.get_running_loop())
 
+                # 2. Формируем начальное состояние для LangGraph
+                initial_state = {
+                    "query": request.prompt,
+                    "context": request.context or [],
+                    "personal_data": request.personal_data or {},
+                    "user_role": request.personal_data.get("role", "employee") if request.personal_data else "employee",
+                    "enable_thinking": request.enable_thinking,
+                    # Остальные поля граф заполнит сам
+                    "classification": "",
+                    "chunks": [],
+                    "available_documents": [],
+                    "llm_messages": [],
+                    "response_chunks": [],
+                    "final_response": "",
+                    "sources": []
+                }
+
                 try:
-                    user_role = request.personal_data.get("role", "employee") if request.personal_data else "employee"
-                    chunks = []
-                    available_documents = None
-                    is_greeting = False
-                    is_personal_question = is_personal_info_query(request.prompt)
+                    # 3. Запускаем стриминг событий от LangGraph
+                    async for event in rag_graph.astream_events(initial_state, version="v2"):
+                        # Проверяем отмену во время генерации
+                        if request.cancelled:
+                            print(f"[WORKER] Request {request.id} cancelled during streaming", flush=True)
+                            break
 
-                    # Определяем тип запроса
-                    if is_personal_question:
-                        print(f"[WORKER] Personal info query", flush=True)
-                    elif is_simple_query(request.prompt):
-                        print(f"[WORKER] Simple/conversational query", flush=True)
-                        is_greeting = True
-                    elif is_document_list_query(request.prompt):
-                        print(f"[WORKER] Document list query", flush=True)
-                        available_documents = get_available_documents(user_role=user_role)
-                    elif is_document_overview_query(request.prompt):
-                        print(f"[WORKER] Document overview query - requesting more chunks", flush=True)
-                        chunks = search(request.prompt, top_k=10, user_role=user_role)
-                        print(f"[WORKER] Found {len(chunks)} chunks for overview", flush=True)
-                        if chunks:
-                            for i, chunk in enumerate(chunks[:3]):
-                                meta = chunk.get('metadata', {})
-                                text_preview = chunk.get('document', '')[:100]
-                                print(f"[WORKER]   Chunk {i+1}: doc_id={meta.get('document_id')}, title='{meta.get('title', '')}', text='{text_preview}...'", flush=True)
-                    elif requires_knowledge_base(request.prompt):
-                        print(f"[WORKER] Knowledge base search required", flush=True)
-                        chunks = search(request.prompt, top_k=5, user_role=user_role)
-                        print(f"[WORKER] Found {len(chunks)} chunks", flush=True)
-                        if chunks:
-                            for i, chunk in enumerate(chunks[:3]):
-                                meta = chunk.get('metadata', {})
-                                text_preview = chunk.get('document', '')[:100]
-                                print(f"[WORKER]   Chunk {i+1}: doc_id={meta.get('document_id')}, title='{meta.get('title', '')}', text='{text_preview}...'", flush=True)
-                    else:
-                        print(f"[WORKER] Abstract/general question - no search needed", flush=True)
-                        is_greeting = True  # Используем тот же режим (без документов)
+                        # 📦 Ловим чанки от LLM
+                        if event["event"] == "on_chat_model_stream":
+                            chunk_data = event["data"].get("chunk")
+                            if chunk_data and hasattr(chunk_data, "content") and chunk_data.content:
+                                request.add_chunk(chunk_data.content)
 
-                    # Собираем промпт
-                    full_prompt = build_prompt(
-                        query=request.prompt,
-                        personal_data=request.personal_data,
-                        chunks=chunks,
-                        available_documents=available_documents,
-                        context=request.context,
-                        is_greeting=is_greeting,
-                        is_personal_question=is_personal_question
-                    )
+                        # 🏁 Ловим завершение генерации
+                        elif event["event"] == "on_chain_end" and event["name"] == "generate":
+                            output = event["data"].get("output", {})
+                            request.response = output.get("final_response", request.response)
+                            request.sources = output.get("sources", [])
+                            break
 
-                    print(f"[WORKER] Prompt length: {len(full_prompt)} chars", flush=True)
-                    # Выводим промпт для отладки (первые 1500 символов)
-                    if chunks:
-                        print(f"[WORKER] === PROMPT PREVIEW (first 1500 chars) ===", flush=True)
-                        print(f"{full_prompt[:1500]}", flush=True)
-                        print(f"[WORKER] === END PROMPT PREVIEW ===\n", flush=True)
-
-                    if chunks:
-                        # Группируем чанки по document_id чтобы избежать дублирования источников
-                        unique_docs = {}
-                        for chunk in chunks:
-                            meta = chunk['metadata']
-                            doc_id = meta.get('document_id')
-                            if doc_id not in unique_docs:
-                                unique_docs[doc_id] = meta
-                        
-                        # Сохраняем уникальные источники в порядке появления
-                        request.sources = list(unique_docs.values())
-                        request.document_id = chunks[0]['metadata'].get('document_id')
-                        
-                        print(f"[WORKER] Found {len(chunks)} chunks from {len(request.sources)} unique documents", flush=True)
-                        for doc_id, meta in unique_docs.items():
-                            print(f"[WORKER]   Document: {meta.get('title')} (id={doc_id})", flush=True)
-
-                    # Генерируем ответ
-                    loop = asyncio.get_event_loop()
-                    executor = self.executor or None
-                    response_text = ""
-
-                    # Используем thinking если включено (не отключаем для приветствий)
-                    use_thinking = request.enable_thinking
-
-                    print(f"[LLM_QUEUE] Generating response (thinking={use_thinking}, is_greeting={is_greeting})", flush=True)
-
-                    def stream_and_collect():
-                        nonlocal response_text
-                        for chunk_text in answer_streaming(full_prompt, enable_thinking=use_thinking):
-                            if request.cancelled:
-                                print(f"[LLM_QUEUE] Request cancelled", flush=True)
-                                break
-                            request.add_chunk(chunk_text)
-                            response_text += chunk_text
-                        return response_text
-
-                    response = await loop.run_in_executor(executor, stream_and_collect)
-                    request.response = response
-
-                    # Завершаем
+                    # 4. Финализация
                     if not request.cancelled:
                         request.status = "completed"
                         request.completed_at = datetime.utcnow()
-                        # Уведомляем SSE о завершении через Queue
-                        request.finish()
+                        request.finish()  # Отправляет {"type": "done"} в SSE-очередь
                         await request.broadcast({
                             "type": "complete",
                             "response": request.response,
                             "sources": request.sources or [],
-                            "document_id": request.document_id
+                            "document_id": request.sources[0].get("document_id") if request.sources else None
                         })
                     else:
                         request.completed_at = datetime.utcnow()
                         request.finish()
-                        print(f"[LLM_QUEUE] Request was cancelled", flush=True)
+                        print(f"[WORKER] Request {request.id} was cancelled", flush=True)
 
                 except Exception as e:
                     request.error = str(e)
                     request.status = "error"
                     request.completed_at = datetime.utcnow()
-                    # Уведомляем SSE об ошибке через Queue
                     request.finish(error=str(e))
                     await request.broadcast({"type": "error", "error": request.error})
+                    print(f"[WORKER] Error in request {request.id}: {e}", flush=True)
 
                 self.queue.task_done()
 
             except Exception as e:
+                print(f"[WORKER] Queue processing error: {e}", flush=True)
                 await asyncio.sleep(0.5)
 
     def stop(self):

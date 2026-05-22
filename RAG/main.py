@@ -103,6 +103,7 @@ import io
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
 from dotenv import load_dotenv
+from agent.graph import get_rag_graph
 
 # Загружаем переменные окружения из .env файла
 load_dotenv()
@@ -149,41 +150,9 @@ async def lifespan(app: FastAPI):
 
     # Startup
     try:
-        # Проверяем и запускаем Ollama
-        if not start_ollama():
-            print("[RAG] ⚠️ Warning: Ollama is not running. LLM requests will fail!", flush=True)
-        
-        init_vectordb()
-        from modules.llm_queue import set_executor, get_llm_queue, init_llm_queue
-        from modules.LLM import answer
-        from config import settings
-
-        init_llm_queue()
-
-        # Embedding модель уже загружена через entrypoint.sh при запуске контейнера
-
-        # Число воркеров из конфига (по умолчанию 2)
-        num_workers = settings.LLM_WORKERS
-        print(f"[RAG] Starting {num_workers} LLM workers...", flush=True)
-
-        _executor = ThreadPoolExecutor(max_workers=num_workers)
-        set_executor(_executor)
-
-        llm_queue = get_llm_queue()
-
-        # Запускаем несколько воркеров для параллельной обработки
-        for i in range(num_workers):
-            asyncio.create_task(llm_queue.process_queue(answer))
-            print(f"[RAG] Worker {i+1}/{num_workers} started", flush=True)
-
-        # Запускаем периодическую очистку кэша
-        _cleanup_task = asyncio.create_task(periodic_cache_cleanup())
-
-        await asyncio.sleep(0.5)
-        print(f"[RAG] Ready! Using LLM model: {settings.LLM_MODEL}", flush=True)
+        get_rag_graph()  # Прогрев графа при старте
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        print(f"[RAG] Graph init error: {e}")
 
     yield
 

@@ -2,6 +2,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
+
+from agent.graph import get_rag_graph
 from modules.llm_queue import get_llm_queue, init_llm_queue
 from modules.auth import validate_service_token
 from config import settings
@@ -101,105 +103,68 @@ async def get_queued_result(request_id: str):
 
 @router.post("/answer/stream")
 async def sse_answer(request: Request, query_request: QueryRequest):
-    """
-    SSE (Server-Sent Events) для real-time потокового ответа LLM.
-    """
-    print(f"[SSE] ===== NEW REQUEST =====", flush=True)
-    print(f"[SSE] Query: '{query_request.query[:100]}...' " if len(query_request.query) > 100 else f"[SSE] Query: '{query_request.query}'", flush=True)
-    print(f"[SSE] Enable thinking: {query_request.enable_thinking}", flush=True)
-    print(f"[SSE] Context messages: {len(query_request.context) if query_request.context else 0}", flush=True)
-    
-    # Проверяем аутентификацию: либо Authorization header, либо service_token
+    # --- Аутентификация (без изменений) ---
     auth_header = request.headers.get("Authorization", "")
-    
+    token = None
     if auth_header.startswith("Bearer "):
-        # JWT токен от фронтенда - проверяем формат
         token = auth_header[7:]
         if token.count('.') != 2:
-            print(f"[SSE] ERROR: Invalid token format", flush=True)
             raise HTTPException(status_code=401, detail="Invalid token format")
-        print(f"[SSE] Auth: Bearer token", flush=True)
     elif query_request.service_token:
-        # Service token от backend
         validate_service_token(query_request.service_token)
-        print(f"[SSE] Auth: Service token", flush=True)
+        token = query_request.service_token
     else:
-        print(f"[SSE] ERROR: No authorization", flush=True)
         raise HTTPException(status_code=401, detail="Authorization required")
 
+    # --- Инициализация состояния для LangGraph ---
+    graph = get_rag_graph()
+    initial_state = {
+        "query": query_request.query,
+        "context": [msg.dict() for msg in query_request.context] if query_request.context else [],
+        "personal_data": query_request.personal_data.dict() if query_request.personal_data else None,
+        "user_role": "employee",  # Можно вынести в personal_data или токен
+        "enable_thinking": query_request.enable_thinking,
+        "classification": "",
+        "chunks": [],
+        "available_documents": [],
+        "llm_messages": [],
+        "response_chunks": [],
+        "final_response": "",
+        "sources": []
+    }
+
     async def event_generator():
-        request_id = None
-        chunks_sent = 0
         try:
-            # Создаём запрос в очереди
-            llm_queue = get_llm_queue()
-            request_id = await llm_queue.add_request(
-                query_request.query,
-                context=query_request.context,
-                personal_data=query_request.personal_data.dict() if query_request.personal_data else None,
-                enable_thinking=query_request.enable_thinking
-            )
-            print(f"[SSE] Request {request_id} added to queue", flush=True)
+            # LangGraph astream_events даёт доступ к каждому узлу и чанкам
+            async for event in graph.astream_events(initial_state, version="v2"):
+                # Отслеживаем завершение узлов (можно логировать)
+                if event["event"] == "on_chain_start":
+                    print(f"[SSE] Node started: {event['name']}", flush=True)
 
-            # Получаем объект запроса
-            req = llm_queue.cache[request_id]
-            
-            # Инициализируем очередь чанков (lazy init в правильном event loop)
-            chunk_queue = req.chunk_queue
+                # Стриминг чанков из generate_response
+                if event["event"] == "on_chat_model_stream":
+                    chunk = event["data"]["chunk"]
+                    if hasattr(chunk, "content") and chunk.content:
+                        yield f"event: chunk\ndata: {json.dumps({'text': chunk.content, 'index': 0})}\n\n"
 
-            # Читаем чанки из очереди в реальном времени
-            while True:
-                # Проверяем, не отключился ли клиент
-                if await request.is_disconnected():
-                    req.cancel()
-                    print(f"[SSE] Client disconnected, cancelling request {request_id}", flush=True)
-                    break
+                # Завершение генерации
+                if event["event"] == "on_chain_end" and event["name"] == "generate":
+                    final_state = event["data"]["output"]
+                    yield f"event: complete\ndata: {json.dumps({
+                        'response': final_state.get('final_response', ''),
+                        'sources': final_state.get('sources', [])
+                    })}\n\n"
 
-                try:
-                    # Ждём следующее сообщение из очереди (с таймаутом для проверки disconnect)
-                    msg = await asyncio.wait_for(chunk_queue.get(), timeout=0.5)
-                    
-                    if msg["type"] == "chunk":
-                        yield f"event: chunk\ndata: {json.dumps({'text': msg['text'], 'index': msg['index']})}\n\n"
-                        chunks_sent += 1
-                        if chunks_sent <= 3 or chunks_sent % 50 == 0:
-                            print(f"[SSE] Sent chunk {chunks_sent}", flush=True)
-                    elif msg["type"] == "done":
-                        # Генерация завершена успешно
-                        print(f"[SSE] Request {request_id} COMPLETED. Chunks sent: {chunks_sent}", flush=True)
-                        yield f"event: complete\ndata: {json.dumps({'response': req.response, 'sources': req.sources or []})}\n\n"
-                        break
-                    elif msg["type"] == "error":
-                        print(f"[SSE] Request {request_id} ERROR: {msg['error']}", flush=True)
-                        yield f"event: error\ndata: {json.dumps({'error': msg['error']})}\n\n"
-                        break
-                        
-                except asyncio.TimeoutError:
-                    # Таймаут - просто продолжаем (проверим disconnect на следующей итерации)
-                    continue
+            print(f"[SSE] Stream finished successfully", flush=True)
 
         except Exception as e:
-            print(f"[SSE] Request {request_id} EXCEPTION: {e}", flush=True)
+            print(f"[SSE] ERROR: {e}", flush=True)
             yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
-        finally:
-            # Cleanup: удаляем завершенный запрос из cache
-            if request_id:
-                try:
-                    llm_queue = get_llm_queue()
-                    if request_id in llm_queue.cache:
-                        del llm_queue.cache[request_id]
-                except:
-                    pass
-            print(f"[SSE] ===== REQUEST {request_id} FINISHED =====", flush=True)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"  # Для nginx
-        }
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
     )
 
 
