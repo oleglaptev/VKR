@@ -277,7 +277,7 @@ export function MainPage({
       />
       
       <MainContent>
-        <Title>HR-Guardian</Title>
+        <Title>ВКР Лаптев О.В.</Title>
         
         {!isEmptyChat ? (
           // Если есть сообщения - показываем нормальный интерфейс
@@ -364,7 +364,7 @@ export function MainPage({
                   ? `Добро пожаловать, ${currentUser.lastName}!`
                   : currentUser?.firstName
                     ? `Добро пожаловать, ${currentUser.firstName}!`
-                    : 'Добро пожаловать в HR-Guardian!'
+                    : 'Добро пожаловать!'
               }
             </WelcomeTitle>
             <WelcomeText>
