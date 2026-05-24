@@ -1,39 +1,43 @@
-# Основные веб-фреймворки
-fastapi>=0.104.0          # FastAPI сервер
-uvicorn>=0.24.0           # ASGI сервер для запуска FastAPI
-python-dotenv>=1.0.0      # Загрузка переменных окружения из .env файла
-python-multipart>=0.0.20  # Required for handling UploadFile / Form data in FastAPI
+# ============================================================
+# requirements.txt
+# RAG-based Document Management System
+# ============================================================
 
-# Работа с базой данных
-SQLAlchemy>=2.0.0         # ORM для PostgreSQL
-psycopg2-binary>=2.9.0    # Драйвер PostgreSQL
+# --- Web Framework & Server ---
+fastapi>=0.104.0              # FastAPI сервер
+uvicorn>=0.24.0               # ASGI сервер для запуска FastAPI
+python-dotenv>=1.0.0          # Загрузка переменных окружения из .env
+python-multipart>=0.0.20      # Обработка UploadFile / Form data в FastAPI
 
-# Планировщик задач
-APScheduler>=3.10.0       # Для автоматической активации версий документов
+# --- Database ---
+SQLAlchemy>=2.0.0             # ORM для PostgreSQL
+psycopg2-binary>=2.9.0        # Драйвер PostgreSQL
 
-# Основные библиотеки для RAG
+# --- Task Scheduler ---
+APScheduler>=3.10.0           # Автоматическая активация версий документов
+
+# --- RAG Core ---
 sentence-transformers>=2.2.0  # Эмбеддинги (multilingual-e5-base)
-numpy>=1.21.0                 # Массивы и математика
-scikit-learn>=1.0.0           # cosine_similarity
-chromadb>=0.4.0               # Векторная БД (локальная, persistent)
+numpy>=1.21.0                 # Массивы и математические операции
+scikit-learn>=1.0.0           # cosine_similarity и другие утилиты
+chromadb>=0.4.0               # Локальная векторная БД (persistent)
 
-# Работа с документами
-python-docx>=0.8.11           # для docx (импортируется как docx)
-PyMuPDF>=1.21.0               # для fitz (PDF)
-markdown>=3.4.0               # для markdown
+# --- Document Processing ---
+python-docx>=0.8.11           # Работа с .docx файлами
+PyMuPDF>=1.21.0               # Работа с PDF (импорт: fitz)
+markdown>=3.4.0               # Парсинг Markdown
 
-# Обработка изображений и OCR
-Pillow>=9.0.0                 # для PIL
-pytesseract>=0.3.10           # для pytesseract
+# --- Image Processing & OCR ---
+Pillow>=9.0.0                 # Обработка изображений
+pytesseract>=0.3.10           # OCR через Tesseract
 
-# Лингвистика (русский язык)
-razdel>=0.5.0                 # для razdel (разбиение на предложения)
+# --- NLP & Linguistics ---
+razdel>=0.5.0                 # Токенизация и разбиение на предложения (RU)
 
-# Клиент для Ollama (OpenAI-совместимый API)
-openai>=1.0.0                 # для работы с Ollama
-
-langchain
-langchain-community
-langchain-ollama
-langgraph
-chromadb
+# --- LLM Clients & Frameworks ---
+openai>=1.0.0                 # OpenAI-совместимый API (для Ollama)
+langchain>=0.1.0              # Основная библиотека LangChain
+langchain-community>=0.0.10   # Интеграции и утилиты сообщества
+langchain-ollama>=0.1.0       # Интеграция с Ollama
+langgraph>=0.2.0             # Оркестрация агентов и графов
+rank-bm25>=0.2.2              # Классический BM25 ранжировщик (PyPI: rank-bm25)

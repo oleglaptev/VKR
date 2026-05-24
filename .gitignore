@@ -10,8 +10,8 @@ venv/
 back_env/
 rag_env/
 
-# Игнорировать RAG папку (отдельная ветка)
-RAG/
+
+
 
 # Игнорировать IDE и системные файлы
 .vscode/
@@ -22,7 +22,6 @@ Thumbs.db
 # Локальные папки
 documents/
 # Python
-__pycache__/
 *.py[cod]
 *$py.class
 *.so
@@ -47,19 +46,13 @@ share/python-wheels/
 MANIFEST
 
 # Virtual Environments
-venv/
 ENV/
 env/
-back_env/
-rag_env/
 
 # IDE
-.vscode/
-.idea/
 *.swp
 *.swo
 *~
-.DS_Store
 
 # Environment variables (local configuration)
 .env
@@ -81,16 +74,9 @@ logs/
 vectordb/
 .chroma/
 
-# OS
-.DS_Store
-Thumbs.db
-
 # Project-specific
-# Note: Backend/ и RAG/ исключаются индивидуально на каждой ветке через локальный .gitignore
 
 # Временные файлы
 *.tmp
 *.temp
-*~
 .cache/
-Backend/

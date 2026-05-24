@@ -1,4 +1,4 @@
-# Синхронизация документов из Backend в RAG систему
+# RAG/routes/sync.py
 from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Query
 from pydantic import BaseModel
 from typing import Optional
@@ -61,7 +61,7 @@ async def sync_document(
         validate_service_token(service_token)
 
         content = await file.read()
-
+        print(f"[Sync] Файл получен: {file.filename} ({len(content):,} байт)", flush=True)
         if not content:
             print(f"[RAG_SYNC] ERROR: File is empty")
             raise ValueError("File is empty")
@@ -83,8 +83,8 @@ async def sync_document(
             file_path=str(temp_file_path),
             access_level=access_level
         )
-
-        print(f"[RAG_SYNC] OK: {chunks_created} chunks created")
+        print(f"[Sync] Индексация завершена. Создано {chunks_created} чанков", flush=True)
+        chunks_created = chunks_created if isinstance(chunks_created, int) else 0
 
         # Удаляем временный файл
         try:
@@ -95,7 +95,7 @@ async def sync_document(
         # Отправляем callback в Backend
         try:
             cb_url = f"{settings.RAG_BACKEND_URL}/internal/rag/sync_result"
-            print(f"[RAG_SYNC] Sending callback to: {cb_url}", flush=True)
+            print(f"[RAG_SYNC] Отправляем callback на: {cb_url}", flush=True)
 
             callback_payload = {
                 "document_id": document_id,
@@ -106,10 +106,11 @@ async def sync_document(
             }
 
             resp = requests.post(cb_url, json=callback_payload, timeout=10)
-            print(f"[RAG_SYNC] Callback sent: {resp.status_code}", flush=True)
+            print(f"[RAG_SYNC] Callback отправлен: {resp.status_code}", flush=True)
         except Exception as e:
-            print(f"[RAG_SYNC] Callback error: {e}")
+            print(f"[RAG_SYNC] Callback ошибка: {e}")
 
+        print(f"[Sync] Callback отправлен в Backend", flush=True)
         return SyncDocumentResponse(
             success=True,
             document_id=document_id,

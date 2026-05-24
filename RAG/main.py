@@ -1,3 +1,4 @@
+# RAG/main.py
 import os
 import sys
 import subprocess
@@ -100,7 +101,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from datetime import datetime
 import io
-from concurrent.futures import ThreadPoolExecutor
 import asyncio
 from dotenv import load_dotenv
 from agent.graph import get_rag_graph
@@ -120,7 +120,7 @@ except ImportError as e:
     raise
 
 try:
-    from modules.db_utility import init_vectordb
+    from RAG.modules.db_utility import init_vectordb
 except ImportError as e:
     raise
 
@@ -131,7 +131,7 @@ _cleanup_task = None
 
 async def periodic_cache_cleanup():
     """Периодическая очистка устаревшего кэша LLM запросов."""
-    from modules.llm_queue import get_llm_queue
+    from RAG.modules.llm_queue import get_llm_queue
     while True:
         await asyncio.sleep(300)  # Каждые 5 минут
         try:
@@ -151,9 +151,12 @@ async def lifespan(app: FastAPI):
     # Startup
     try:
         get_rag_graph()  # Прогрев графа при старте
+        from RAG.modules.hybrid_search import update_index
+        print("[RAG] 🔄 Building/Hydrating BM25 hybrid index...", flush=True)
+        update_index()
+        print("[RAG] ✅ Hybrid search ready.", flush=True)
     except Exception as e:
-        print(f"[RAG] Graph init error: {e}")
-
+        print(f"[RAG] Startup warning: {e}", flush=True)
     yield
 
     # Shutdown - корректно завершаем executor и cleanup task

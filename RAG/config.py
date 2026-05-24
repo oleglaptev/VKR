@@ -1,3 +1,4 @@
+# RAG/config.py
 import os
 
 # Для локальной разработки загружаем .env

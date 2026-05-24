@@ -1,10 +1,11 @@
+# RAG/routes/query.py
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
 
 from agent.graph import get_rag_graph
-from modules.llm_queue import get_llm_queue, init_llm_queue
+from modules.llm_queue import get_llm_queue, init_llm_queue, is_simple_query
 from modules.auth import validate_service_token
 from config import settings
 import json
@@ -19,11 +20,12 @@ router = APIRouter(prefix="/rag", tags=["RAG Query"])
 # Схемы данных
 
 class PersonalData(BaseModel):
-    """Персональные данные пользователя (full_name, position, department, employee_id)."""
+    """Персональные данные пользователя"""
     full_name: Optional[str] = None
     position: Optional[str] = None
     department: Optional[str] = None
     employee_id: Optional[int] = None
+    role: Optional[str] = None
 
 
 class ContextMessage(BaseModel):
@@ -39,6 +41,7 @@ class QueryRequest(BaseModel):
     personal_data: Optional[PersonalData] = None  # Персональные данные пользователя
     service_token: Optional[str] = None  # Токен для Backend service-to-service auth (опционально)
     enable_thinking: bool = False  # Режим "thinking" для Qwen3
+    employee_directory: Optional[List[PersonalData]] = None
 
 
 # Эндпоинты
@@ -57,6 +60,7 @@ async def queue_answer(request: QueryRequest):
     """
     # Валидируем service token
     validate_service_token(request.service_token)
+    print(f"[API] Получен запрос в очередь: '{request.query[:50]}...'", flush=True)
     
     try:
         llm_queue = get_llm_queue()
@@ -67,6 +71,7 @@ async def queue_answer(request: QueryRequest):
             personal_data=request.personal_data,
             enable_thinking=request.enable_thinking
         )
+        print(f"[API] Запрос добавлен в очередь, ID: {request_id}", flush=True)
         return {
             "success": True,
             "request_id": request_id,
@@ -116,14 +121,31 @@ async def sse_answer(request: Request, query_request: QueryRequest):
     else:
         raise HTTPException(status_code=401, detail="Authorization required")
 
-    # --- Инициализация состояния для LangGraph ---
+
+    if is_simple_query(query_request.query):
+        print(
+            f"[API] SSE: {'быстрый ответ (без поиска)' if is_simple_query(query_request.query) 
+            else 'RAG-поиск + LLM'}",
+            flush=True)
+        async def fast_generator():
+            greeting = "Привет! Я готов помочь с кадровыми вопросами. Что вас интересует?"
+            yield f"event: chunk\ndata: {json.dumps({'text': greeting, 'index': 0})}\n"
+            yield f"event: complete\ndata: {json.dumps({'response': greeting, 'sources': []})}\n"
+
+        return StreamingResponse(
+            fast_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+        )
     graph = get_rag_graph()
     initial_state = {
         "query": query_request.query,
         "context": [msg.dict() for msg in query_request.context] if query_request.context else [],
         "personal_data": query_request.personal_data.dict() if query_request.personal_data else None,
-        "user_role": "employee",  # Можно вынести в personal_data или токен
+        "user_role": "employee",
         "enable_thinking": query_request.enable_thinking,
+        "employee_directory": [emp.dict() for emp in
+                               query_request.employee_directory] if query_request.employee_directory else [],
         "classification": "",
         "chunks": [],
         "available_documents": [],
@@ -135,31 +157,21 @@ async def sse_answer(request: Request, query_request: QueryRequest):
 
     async def event_generator():
         try:
-            # LangGraph astream_events даёт доступ к каждому узлу и чанкам
-            async for event in graph.astream_events(initial_state, version="v2"):
-                # Отслеживаем завершение узлов (можно логировать)
+            thread_id = f"session_{request.client.host}_{hash(query_request.query)}"
+            config = {"configurable": {"thread_id": thread_id}}
+            async for event in graph.astream_events(initial_state, config=config, version="v2"):
                 if event["event"] == "on_chain_start":
                     print(f"[SSE] Node started: {event['name']}", flush=True)
-
-                # Стриминг чанков из generate_response
                 if event["event"] == "on_chat_model_stream":
                     chunk = event["data"]["chunk"]
                     if hasattr(chunk, "content") and chunk.content:
-                        yield f"event: chunk\ndata: {json.dumps({'text': chunk.content, 'index': 0})}\n\n"
-
-                # Завершение генерации
+                        yield f"event: chunk\ndata: {json.dumps({'text': chunk.content, 'index': 0})}\n"
                 if event["event"] == "on_chain_end" and event["name"] == "generate":
                     final_state = event["data"]["output"]
-                    yield f"event: complete\ndata: {json.dumps({
-                        'response': final_state.get('final_response', ''),
-                        'sources': final_state.get('sources', [])
-                    })}\n\n"
-
-            print(f"[SSE] Stream finished successfully", flush=True)
-
+                    yield f"event: complete\ndata: {json.dumps({'response': final_state.get('final_response', ''), 'sources': final_state.get('sources', [])})}\n"
         except Exception as e:
             print(f"[SSE] ERROR: {e}", flush=True)
-            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n"
 
     return StreamingResponse(
         event_generator(),

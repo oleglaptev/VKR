@@ -1,29 +1,29 @@
 #!/bin/bash
 set -e
-
 echo "[OLLAMA] Starting Ollama server..."
-
-# Запускаем Ollama в фоне
 ollama serve &
 OLLAMA_PID=$!
 
-# Ждем пока сервер запустится
 echo "[OLLAMA] Waiting for server to start..."
 sleep 5
 
-# Проверяем есть ли модель
-MODEL_NAME="${LLM_MODEL:-qwen2.5:3b}"
-echo "[OLLAMA] Checking if model $MODEL_NAME exists..."
+MAIN_MODEL="${LLM_MODEL:-qwen2.5:3b}"
 
-if ! ollama list | grep -q "$MODEL_NAME"; then
-    echo "[OLLAMA] Model not found. Pulling $MODEL_NAME..."
-    echo "[OLLAMA] This will take 5-10 minutes (~2GB download)..."
-    ollama pull "$MODEL_NAME"
-    echo "[OLLAMA] ✅ Model $MODEL_NAME ready!"
-else
-    echo "[OLLAMA] ✅ Model $MODEL_NAME already exists!"
+# Проверяем и подтягиваем основную модель
+if ! ollama list 2>/dev/null | grep -q "$MAIN_MODEL"; then
+  echo "[OLLAMA] Pulling $MAIN_MODEL..."
+  ollama pull "$MAIN_MODEL"
 fi
 
-# Держим контейнер активным
+# ⚠️ Spec-модель пока не создаём — фича не готова в Ollama 0.24.0
+# Когда поддержка появится, добавьте:
+# SPEC_MODEL="${MAIN_MODEL}-spec"
+# if ! ollama list | grep -q "$SPEC_MODEL"; then
+#   ollama create --experimental "$SPEC_MODEL" -f /tmp/Modelfile.spec 2>/dev/null && export LLM_MODEL="$SPEC_MODEL"
+# fi
+
+export LLM_MODEL="$MAIN_MODEL"
+echo "[OLLAMA] ✅ Active model: $LLM_MODEL"
 echo "[OLLAMA] Server ready on :11434"
+
 wait $OLLAMA_PID

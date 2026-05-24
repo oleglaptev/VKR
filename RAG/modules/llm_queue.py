@@ -1,7 +1,4 @@
-"""
-Очередь обработки запросов к LLM
-Управляет запросами, кэширует результаты и обрабатывает их в фоновых потоках
-"""
+# RAG/modules/llm_queue.py
 import asyncio
 import uuid
 import re
@@ -477,6 +474,7 @@ class LLMQueue:
                     continue
 
                 request.status = "processing"
+                print(f"[Queue] Обработка запроса {request.id[:8]}... (статус: processing)", flush=True)
                 request.set_loop(asyncio.get_running_loop())
 
                 # 2. Формируем начальное состояние для LangGraph
@@ -484,9 +482,10 @@ class LLMQueue:
                     "query": request.prompt,
                     "context": request.context or [],
                     "personal_data": request.personal_data or {},
-                    "user_role": request.personal_data.get("role", "employee") if request.personal_data else "employee",
+                    "employee_directory": request.personal_data.get("directory", []),
+                    # Backend должен передать список сюда, либо используйте отдельное поле
+                    "user_role": (request.personal_data or {}).get("role", "employee"),
                     "enable_thinking": request.enable_thinking,
-                    # Остальные поля граф заполнит сам
                     "classification": "",
                     "chunks": [],
                     "available_documents": [],
@@ -498,7 +497,8 @@ class LLMQueue:
 
                 try:
                     # 3. Запускаем стриминг событий от LangGraph
-                    async for event in rag_graph.astream_events(initial_state, version="v2"):
+                    config = {"configurable": {"thread_id": request.id}}  # 👈 Уникальная сессия
+                    async for event in rag_graph.astream_events(initial_state, config=config, version="v2"):
                         # Проверяем отмену во время генерации
                         if request.cancelled:
                             print(f"[WORKER] Request {request.id} cancelled during streaming", flush=True)
@@ -519,6 +519,7 @@ class LLMQueue:
 
                     # 4. Финализация
                     if not request.cancelled:
+                        print(f"[Queue] Запрос {request.id[:8]} выполнен успешно", flush=True)
                         request.status = "completed"
                         request.completed_at = datetime.utcnow()
                         request.finish()  # Отправляет {"type": "done"} в SSE-очередь
