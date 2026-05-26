@@ -1,12 +1,18 @@
 # RAG/agent/graph.py
-from typing import TypedDict, List, Dict, Any, Optional
-from langgraph.graph import StateGraph, END, START
 import asyncio
-from config import settings
-from RAG.modules import search, get_available_documents
-from RAG.modules import SYSTEM_MESSAGE, LLM_OPTIONS, MODEL, client as sync_client
+import logging
+import time
+from typing import TypedDict, List, Dict, Any, Optional
+
+from langgraph.graph import StateGraph, END, START
 from openai import AsyncOpenAI
-from RAG.modules import hybrid_search
+
+from modules.hybrid_search import hybrid_search
+from modules.LLM import SYSTEM_MESSAGE, LLM_OPTIONS, MODEL
+from modules.db_utility import get_available_documents
+from config import settings
+
+logger = logging.getLogger(__name__)
 
 #Async-клиент для LangGraph
 async_client = AsyncOpenAI(base_url=f"{settings.LLM_BASE_URL}/v1", api_key=settings.LLM_API_KEY)
@@ -46,6 +52,10 @@ class AgentState(TypedDict):
     rewritten_query: Optional[str] = None
     retry_count: int = 0
     validation_passed: bool = False
+    trace_id: str  # Уникальный ID сессии (генерировать в routes)
+    _start_time: float = 0.0  # Внутреннее поле для замера
+    _retrieval_start: float = 0.0
+    _generation_start: float = 0.0
 
 
 
@@ -80,10 +90,10 @@ async def rewrite_query(state: AgentState) -> dict:
             extra_body={"options": {"num_predict": 64, "num_ctx": 1024}}
         )
         rewritten = resp.choices[0].message.content.strip()
-        print(f"[Graph] Запрос перефразирован: '{state['query']}' → '{rewritten}'", flush=True)
-        return {"rewritten_query": rewritten if rewritten else state["query"]}
+        logger.info("Запрос перефразирован: '%s' → '%s'", state["query"], rewritten)
+        return {"rewritten_query": rewritten if rewritten != "" else state["query"]}
     except Exception:
-        print("[Graph] Перефразирование пропущено (использован оригинал)", flush=True)
+        logger.warning("Перефразирование пропущено (использован оригинал)")
         return {"rewritten_query": state["query"]}  # Фоллбэк на оригинал
 
 
@@ -118,7 +128,7 @@ def classify_query(state: AgentState) -> dict:
     Определяет маршрут обработки: приветствие, личные данные, поиск коллеги, список
     файлов, обзор или поиск по БЗ.
     """
-    print(f"[Graph] Классификация запроса: {state['query'][:40]}...", flush=True)
+    logger.debug("Классификация запроса: %s...", state["query"][:40])
     q = state["query"].lower().strip()
     if _is_simple_query(q): return {"classification": "greeting"}
     if _is_employee_lookup(q): return {"classification": "employee_lookup"}  # ✅ НОВОЕ
@@ -143,34 +153,43 @@ async def fetch_context(state: AgentState) -> dict:
     Асинхронно выполняет поиск в БЗ или получение списка документов,
     формирует списки чанков и уникальных источников.
     """
+    state["_retrieval_start"] = time.time()
     cls = state["classification"]
     chunks, docs = [], []
 
     if cls in ("overview", "kb_search"):
         top_k = 10 if cls == "overview" else 5
-        chunks = await asyncio.to_thread(hybrid_search, state.get("rewritten_query", state["query"]), top_k=top_k, user_role=state["user_role"])
+        chunks = await hybrid_search(state.get("rewritten_query", state["query"]),
+                                     top_k=top_k, user_role=state["user_role"])
         unique = {}
         for c in chunks:
             doc_id = c["metadata"].get("document_id")
             if doc_id not in unique:
                 unique[doc_id] = c["metadata"]
-        print(f"[Graph] Контекст загружен. Чанков: {len(chunks)}, Док.: {len(docs)}", flush=True)
-        return {"chunks": chunks, "sources": list(unique.values())}
+        logger.info("Контекст загружен. Чанков: %d, Док.: %d", len(chunks), len(docs))
+        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
+        return {"chunks": chunks, "sources": list(unique.values()), "retrieval_latency_ms": retrieval_ms }
 
     elif cls == "doc_list":
         docs = await asyncio.to_thread(get_available_documents, user_role=state["user_role"])
-        return {"available_documents": docs}
+        logger.info("Получен список документов: %d шт.", len(docs))
+        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
+        return {"available_documents": docs, "retrieval_latency_ms": retrieval_ms}
 
     # Fallback: если поиск не дал результатов, пробуем расширенный поиск или помечаем статус
     if cls in ("kb_search", "overview") and not chunks:
+        logger.warning("Поиск не вернул результатов для запроса: %s", state.get("rewritten_query", state["query"])[:50])
         # Попробуем увеличить top_k или вернуть флаг для уточнения
+        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
         return {
             "chunks": [],
             "sources": [],
             "available_documents": [],
-            "need_clarification": True  # 👈 Новый флаг
+            "need_clarification": True,
+            "retrieval_latency_ms": retrieval_ms
         }
-    return {"chunks": chunks, "sources": [], "available_documents": []}
+    retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
+    return {"chunks": chunks, "sources": [], "available_documents": [], "retrieval_latency_ms": retrieval_ms}
 
 
 def format_prompt(state: AgentState) -> dict:
@@ -220,7 +239,7 @@ def format_prompt(state: AgentState) -> dict:
         messages.append({"role": "user", "content": context_text})
 
     messages.append({"role": "user", "content": state["query"]})
-    print(f"[Graph] Промпт собран: {len(messages)} сообщений, режим: {state['classification']}", flush=True)
+    logger.info("Промпт собран: %d сообщений, режим: %s", len(messages), state['classification'])
     return {"llm_messages": messages}
 
 
@@ -230,6 +249,7 @@ async def generate_response(state: AgentState) -> dict:
     Адаптирует системный промпт под режим рассуждений (thinking mode).
     Собирает чанки и финальный текст ответа.
     """
+    state["_generation_start"] = time.time()
     enable_think = state["enable_thinking"]
     system_msg = state["llm_messages"][0]["content"]
 
@@ -248,7 +268,7 @@ async def generate_response(state: AgentState) -> dict:
     final_text = ""
 
     # Запускаем потоковую генерацию
-    print(f"[Graph] Старт генерации LLM (thinking: {enable_think})...", flush=True)
+    logger.info("Старт генерации LLM (thinking: %s)...", enable_think)
     stream = await async_client.chat.completions.create(
         model=MODEL,
         messages=messages,
@@ -266,8 +286,11 @@ async def generate_response(state: AgentState) -> dict:
             text = chunk.choices[0].delta.content
             chunks_collected.append(text)
             final_text += text
-    print(f"[Graph] Генерация завершена. Ответ: {len(final_text)} символов", flush=True)
-    return {"response_chunks": chunks_collected, "final_response": final_text}
+    logger.info("Генерация завершена. Ответ: %d символов", len(final_text))
+    generation_latency_ms = (time.time() - state["_generation_start"]) * 1000
+    return {"response_chunks": chunks_collected,
+            "final_response": final_text,
+            "generation_latency_ms": generation_latency_ms}
 
 
 def validate_response(state: AgentState) -> dict:
@@ -287,7 +310,7 @@ def validate_response(state: AgentState) -> dict:
             return {"retry_count": retry + 1, "next_step": "rewrite"}
         else:
             return {"validation_passed": True, "next_step": "__end__"}
-
+    logger.debug("Ответ прошёл валидацию")
     return {"validation_passed": True, "next_step": "__end__"}
 
 
@@ -297,6 +320,41 @@ def route_after_validate(state: AgentState) -> str:
         return "rewrite"
     return "__end__"  # Завершение графа
 
+'''
+async def log_metrics_node(state: AgentState) -> dict:
+    """Финальный узел: записывает метрики в БД."""
+    try:
+        total_ms = (time.time() - state.get("_start_time", time.time())) * 1000
+        retrieval_ms = state.get("retrieval_latency_ms", 0)
+        generation_ms = state.get("generation_latency_ms", 0)
+
+        # Простая эвристика для context_precision (замените на ragas позже)
+        chunks = len(state.get("chunks", []))
+        sources = len(state.get("sources", []))
+        context_prec = min(1.0, sources / max(1, chunks)) if chunks > 0 else 0.0
+
+        # Faithfulness: эвристика по наличию источников и длине ответа
+        resp = state.get("final_response", "")
+        faith = 0.9 if (sources > 0 and len(resp) > 100 and "не могу" not in resp.lower()) else 0.5
+
+        log_query_metrics(
+            trace_id=state["trace_id"],
+            query=state["query"][:500],  # Обрезаем длинные запросы
+            user_role=state["user_role"],
+            classification=state["classification"],
+            chunks_retrieved=len(state.get("chunks", [])),
+            response_length=len(resp),
+            retrieval_ms=retrieval_ms,
+            generation_ms=generation_ms,
+            total_ms=total_ms,
+            context_precision=context_prec,
+            faithfulness=faith,
+            answer_relevance=0.8 if not resp.endswith("?") else 0.6
+        )
+    except Exception as e:
+        logger.warning("Ошибка логирования метрик: %s", e)
+    return {}  # Не меняем state
+'''
 
 def build_rag_graph():
     """Создаёт и компилирует динамический граф LangGraph с условными ветками и памятью."""
@@ -309,6 +367,7 @@ def build_rag_graph():
     builder.add_node("generate", generate_response)
     builder.add_node("rewrite", rewrite_query)
     builder.add_node("validate", validate_response)
+    #builder.add_node("log_metrics", log_metrics_node)
 
     # Линейный старт
     builder.add_edge(START, "classify")
@@ -332,6 +391,8 @@ def build_rag_graph():
         route_after_validate,
         {"rewrite": "rewrite", "__end__": END}
     )
+
+    #builder.add_edge("log_metrics", END)
 
     # Активируем Checkpointer для сохранения сессий
     from langgraph.checkpoint.memory import MemorySaver

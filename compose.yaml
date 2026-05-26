@@ -88,6 +88,12 @@ services:
     volumes:
       - vectordb:/app/vectordb:rw
       - embedding-cache:/app/models_cache:rw
+      - rag-metrics:/app/metrics:rw
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/rag/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     dns:
       - 8.8.8.8
       - 1.1.1.1
@@ -120,6 +126,8 @@ volumes:
     name: hr-guardian_embedding-cache
   document-files:
     name: hr-guardian_document-files
+  rag-metrics:
+    name: hr-guardian_rag-metrics
 
 networks:
   default:

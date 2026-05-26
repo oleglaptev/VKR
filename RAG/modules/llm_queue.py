@@ -1,17 +1,16 @@
 # RAG/modules/llm_queue.py
 import asyncio
-import uuid
+import logging
 import re
+import uuid
+from concurrent.futures import Executor
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, Set
-from concurrent.futures import Executor
-from fastapi import WebSocket
-from modules.db_utility import search, get_available_documents
-from modules.LLM import answer_streaming
 
-# ═════════════════════════════════════════════════════════════════════════
-# ПАТТЕРНЫ ДЛЯ ОПРЕДЕЛЕНИЯ ТИПА ЗАПРОСА
-# ═════════════════════════════════════════════════════════════════════════
+from fastapi import WebSocket
+
+logger = logging.getLogger(__name__)
+
 
 # Простые приветствия - не требуют поиска в базе знаний
 SIMPLE_GREETINGS = {
@@ -416,9 +415,12 @@ class LLMQueue:
         self.processing = False
         self.executor: Optional[Executor] = None
 
-    async def add_request(self, prompt: str, context: Optional[list] = None, personal_data: Optional[dict] = None, enable_thinking: bool = False) -> str:
-        request = LLMRequest(prompt, context=context, personal_data=personal_data, enable_thinking=enable_thinking)
-        print(f"[LLM_QUEUE] add_request called: ID={request.id}, prompt='{prompt[:50]}...', context={len(context or [])}, thinking={enable_thinking}", flush=True)
+    async def add_request(self, prompt: str, context: Optional[list] = None,
+                          personal_data: Optional[dict] = None, enable_thinking: bool = False) -> str:
+        request = LLMRequest(prompt, context=context, personal_data=personal_data,
+                             enable_thinking=enable_thinking)
+        logger.debug("add_request: ID=%s, prompt='%s...', thinking=%s",
+                     request.id, request.prompt[:50], request.enable_thinking)
 
         try:
             await asyncio.wait_for(self.queue.put(request), timeout=1.0)
@@ -468,7 +470,7 @@ class LLMQueue:
                 except asyncio.TimeoutError:
                     continue
 
-                print(f"[WORKER] Got request {request.id}: '{request.prompt[:50]}...' ", flush=True)
+                logger.info("Получен запрос из очереди: ID=%s", request.id)
                 if request.cancelled:
                     self.queue.task_done()
                     continue

@@ -1,9 +1,10 @@
 # RAG/main.py
+import logging
 import os
-import sys
-import subprocess
-import time
 import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 # ═══════════════════════════════════════════════════════════════
@@ -13,7 +14,11 @@ from pathlib import Path
 # ═══════════════════════════════════════════════════════════════
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-
+logging.basicConfig(
+    level=logging.DEBUG,  # В продакшене обычно INFO
+    format="%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
 
 def is_ollama_running(host: str = "localhost", port: int = 11434) -> bool:
     """Проверяет, запущена ли Ollama на заданном хосте/порте."""
@@ -115,12 +120,12 @@ sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
 sys.path.append(str(Path(__file__).parent.parent))
 
 try:
-    from routes import query_router, sync_router
+    from routes import query, sync
 except ImportError as e:
     raise
 
 try:
-    from RAG.modules.db_utility import init_vectordb
+    from modules.db_utility import init_vectordb
 except ImportError as e:
     raise
 
@@ -131,7 +136,7 @@ _cleanup_task = None
 
 async def periodic_cache_cleanup():
     """Периодическая очистка устаревшего кэша LLM запросов."""
-    from RAG.modules.llm_queue import get_llm_queue
+    from modules.llm_queue import get_llm_queue
     while True:
         await asyncio.sleep(300)  # Каждые 5 минут
         try:
@@ -147,11 +152,10 @@ async def periodic_cache_cleanup():
 async def lifespan(app: FastAPI):
     """Управление жизненным циклом приложения."""
     global _executor, _cleanup_task
-
     # Startup
     try:
         get_rag_graph()  # Прогрев графа при старте
-        from RAG.modules.hybrid_search import update_index
+        from modules.hybrid_search import update_index
         print("[RAG] 🔄 Building/Hydrating BM25 hybrid index...", flush=True)
         update_index()
         print("[RAG] ✅ Hybrid search ready.", flush=True)
@@ -188,8 +192,8 @@ async def validation_handler(request: Request, exc: RequestValidationError):
 
 
 # Регистрация routes
-app.include_router(query_router)
-app.include_router(sync_router)
+app.include_router(query.router)
+app.include_router(sync.router)
 
 # Root endpoint
 @app.get("/")

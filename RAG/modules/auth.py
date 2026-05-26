@@ -1,6 +1,7 @@
 # RAG / modules / auth.py
 """Модуль авторизации для RAG API"""
 import os
+
 from fastapi import HTTPException
 
 

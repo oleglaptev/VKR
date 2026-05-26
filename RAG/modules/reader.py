@@ -1,12 +1,16 @@
 # RAG/modules/reader.py
 import io
+import logging
 import re
 from pathlib import Path
-from docx import Document
-import markdown
+
 import fitz  # PyMuPDF
-from PIL import Image
+import markdown
 import pytesseract
+from PIL import Image
+from docx import Document
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentReader:

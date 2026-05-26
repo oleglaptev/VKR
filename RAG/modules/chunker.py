@@ -1,13 +1,13 @@
 # RAG/modules/chunker.py
-from sentence_transformers import SentenceTransformer
-from razdel import sentenize
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-from contextlib import contextmanager
-import os
 import logging
+import os
+from contextlib import contextmanager
 from functools import lru_cache
 
+import numpy as np
+from razdel import sentenize
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
 
 try:
     import torch

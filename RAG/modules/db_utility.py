@@ -1,11 +1,16 @@
 # RAG/modules/db_utility.py
-from datetime import datetime
-from modules.reader import DocumentReader
-from modules.chunker import semantic_chunking_vectors, query_vectorizing
-import chromadb
+import logging
 import os
-import numpy as np
+from datetime import datetime
 from pathlib import Path
+
+import chromadb
+import numpy as np
+
+from modules.chunker import semantic_chunking_vectors, query_vectorizing
+from modules.reader import DocumentReader
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent.parent
 
@@ -28,8 +33,9 @@ def reduce_vector_dimensionality(vectors, target_dim=384):
     """
     try:
         if not vectors or len(vectors) == 0:
+            logger.debug("Пустой список векторов, пропускаем уменьшение размерности")
             return vectors
-        
+
         # Определяем текущую размерность векторов
         if isinstance(vectors[0], (list, tuple)):
             current_dim = len(vectors[0])
@@ -37,20 +43,27 @@ def reduce_vector_dimensionality(vectors, target_dim=384):
             current_dim = vectors[0].shape[0] if hasattr(vectors[0], 'shape') else 0
 
         if current_dim <= target_dim:
+            logger.debug("Размерность векторов (%d) <= целевой (%d), пропускаем PCA", current_dim, target_dim)
             return vectors
-        
+
+        logger.info("Уменьшение размерности векторов: %d → %d", current_dim, target_dim)
+
         # Пытаемся использовать PCA для уменьшения размерности
         try:
             from sklearn.decomposition import PCA
             vectors_array = np.array(vectors)
             pca = PCA(n_components=target_dim)
             reduced = pca.fit_transform(vectors_array)
+            logger.debug("PCA применён успешно, возвращено %d векторов", len(reduced))
             return reduced.tolist()
         except ImportError:
+            logger.warning("scikit-learn не установлен, пропускаем уменьшение размерности")
             return vectors
         except Exception as e:
+            logger.warning("Ошибка при применении PCA: %s", e)
             return vectors
     except Exception as e:
+        logger.exception("Непредвиденная ошибка в reduce_vector_dimensionality")
         return vectors
 
 
@@ -65,14 +78,22 @@ def init_vectordb(path: str = "vectordb"):
             Экземпляр коллекции ChromaDB.
         """
     global client, collection
+
     if client is None:
         db_path = Path(path)
         if not db_path.is_absolute():
             db_path = (BASE_DIR / path).resolve()
         os.makedirs(db_path, exist_ok=True)
-        client = chromadb.PersistentClient(path=str(db_path))
+        logger.info("Инициализация ChromaDB PersistentClient: %s", db_path)
+        try:
+            client = chromadb.PersistentClient(path=str(db_path))
+            logger.debug("ChromaDB клиент успешно инициализирован")
+        except Exception as e:
+            logger.error("Ошибка инициализации ChromaDB клиента: %s", e)
+            raise
 
     if collection is None:
+        logger.info("Создание/получение коллекции 'documents'")
         collection = client.get_or_create_collection(
             name="documents",
             metadata={
@@ -83,6 +104,8 @@ def init_vectordb(path: str = "vectordb"):
                 "hnsw:batch_size": 100
             }
         )
+        logger.debug("Коллекция готова, конфигурация HNSW: cosine, M=8, ef_search=60")
+
     return collection
 
 
@@ -102,29 +125,41 @@ def sync_document_version(
     Returns:
         Количество добавленных чанков.
     """
+    logger.info("Начало синхронизации: документ ID=%d, версия %d, '%s'", document_id, version_id, title)
+
     try:
+        # Загрузка контента
         if not content and file_path:
+            logger.debug("Чтение контента из файла: %s", file_path)
             content = reader.read(file_path)
         if not content:
-            print(f"[SYNC] Warning: Empty content for doc {document_id} v{version_id}")
+            logger.warning("Пустой контент для документа ID=%d, версия %d", document_id, version_id)
             return 0
 
+        # Инициализация векторной БД
         try:
             init_vectordb()
+            logger.debug("Vectordb инициализирован для синхронизации")
         except Exception as e:
-            print(f"[SYNC] Vectordb init warning: {e}")
+            logger.warning("Ошибка инициализации vectordb: %s", e)
             return 0
 
+        # Семантическое чанкование
+        logger.debug("Запуск семантического чанкования...")
         chunks, vectors = semantic_chunking_vectors(content)
-        print(f"[DB] Документ ID={document_id} разбит на {len(chunks)} чанков", flush=True)
+        logger.info("Документ ID=%d разбит на %d чанков", document_id, len(chunks))
+
         if not chunks:
-            print(f"[SYNC] Warning: No chunks generated for doc {document_id} v{version_id}")
+            logger.warning("Не удалось сгенерировать чанки для документа %d (версия %d)", document_id, version_id)
             return 0
 
+        # Уменьшение размерности векторов
         vectors = reduce_vector_dimensionality(vectors)
+        logger.debug("Векторы подготовлены: %d шт.", len(vectors))
 
-        # Удаляем старые чанки текущей версии
+        # Удаление старых чанков текущей версии
         try:
+            logger.debug("Поиск старых чанков для удаления (doc_id=%d, ver_id=%d)", document_id, version_id)
             old_chunks = collection.get(
                 where={"$and": [
                     {"document_id": {"$eq": document_id}},
@@ -133,10 +168,13 @@ def sync_document_version(
             )
             if old_chunks.get("ids"):
                 collection.delete(ids=old_chunks["ids"])
+                logger.info("Удалено %d устаревших чанков", len(old_chunks["ids"]))
+            else:
+                logger.debug("Устаревшие чанки не найдены, удаление не требуется")
         except Exception as e:
-            print(f"[SYNC] Delete warning: {e}")
+            logger.warning("Ошибка при удалении старых чанков: %s", e)
 
-        # Формируем ID и метаданные для новых чанков
+        # Формирование ID и метаданных для новых чанков
         ids = [f"doc_{document_id}_v{version_id}_c{i}" for i in range(len(chunks))]
         metadatas = [{
             "document_id": document_id,
@@ -148,18 +186,28 @@ def sync_document_version(
             "access_level": access_level,
         } for i in range(len(chunks))]
 
-        # Вставляем чанки, эмбеддинги и метаданные в Chroma
+        # Вставка чанков в Chroma
+        logger.debug("Добавление %d новых чанков в коллекцию", len(chunks))
         collection.add(ids=ids, documents=chunks, embeddings=vectors, metadatas=metadatas)
+        logger.info("Чанки успешно добавлены в векторную БД")
 
-        # Обновляем BM25 индекс (ленивый импорт для избежания circular import)
+        # Обновление BM25 индекса
         try:
             from modules.hybrid_search import update_index
+            logger.debug("Обновление гибридного (BM25) индекса...")
             update_index()
+            logger.info("Гибридный индекс обновлён")
+        except ImportError:
+            logger.warning("Модуль hybrid_search не найден, обновление индекса пропущено")
         except Exception as e:
-            print(f"[HYBRID] Index update skipped: {e}", flush=True)
+            logger.warning("Ошибка обновления гибридного индекса: %s", e)
+
+        logger.info("Синхронизация завершена: документ %d (версия %d), добавлено %d чанков",
+                    document_id, version_id, len(chunks))
         return len(chunks)
+
     except Exception as e:
-        print(f"[SYNC] Critical error: {e}")
+        logger.exception("Критическая ошибка синхронизации документа ID=%d, версия %d", document_id, version_id)
         raise
 
 
@@ -174,15 +222,20 @@ def get_available_documents(user_role: str = "employee"):
     Returns:
         Список словарей с title и document_id.
     """
+    logger.debug("Запрос доступных документов для роли: %s", user_role)
+
     try:
         init_vectordb()
 
         # Определяем фильтр по уровню доступа
         if user_role in ("admin", "hr"):
             where_filter = None
+            logger.debug("Фильтр доступа отключён (роль: %s)", user_role)
         else:
             where_filter = {"access_level": {"$eq": "all"}}
+            logger.debug("Применён фильтр доступа: access_level='all'")
 
+        logger.debug("Выполнение запроса к коллекции...")
         results = collection.get(
             where=where_filter,
             include=["metadatas"]
@@ -199,9 +252,12 @@ def get_available_documents(user_role: str = "employee"):
                         "title": meta.get("title", f"Документ {doc_id}")
                     }
 
-        return list(seen_docs.values())
+        doc_list = list(seen_docs.values())
+        logger.info("Найдено %d уникальных документов для роли '%s'", len(doc_list), user_role)
+        return doc_list
+
     except Exception as e:
-        print(f"[GET_DOCUMENTS] Error: {e}")
+        logger.error("Ошибка при получении списка документов (роль: %s): %s", user_role, e)
         return []
 
 
@@ -218,7 +274,12 @@ def search(query: str, top_k: int = 5, user_role: str = "employee"):
     Returns:
         Список найденных чанков с метаданными и дистанцией.
     """
+    logger.debug("Поиск: запрос='%s...', top_k=%d, роль=%s", query[:50], top_k, user_role)
+
     init_vectordb()
+
+    # Кодирование запроса
+    logger.debug("Векторизация поискового запроса...")
     embedded = query_vectorizing(query)
 
     # Определяем фильтр по уровню доступа
@@ -227,6 +288,8 @@ def search(query: str, top_k: int = 5, user_role: str = "employee"):
     else:
         where_filter = {"access_level": {"$eq": "all"}}
 
+    # Выполнение запроса к коллекции
+    logger.debug("Выполнение векторного поиска в коллекции...")
     results = collection.query(
         query_embeddings=[embedded],
         n_results=top_k,
@@ -234,16 +297,21 @@ def search(query: str, top_k: int = 5, user_role: str = "employee"):
         include=["documents", "metadatas", "distances"]
     )
 
-    # Фильтруем результаты по порогу косинусного расстояния и собираем ответ
+    # Фильтрация результатов по порогу косинусного расстояния
     matches = []
     for i in range(len(results["ids"][0])):
-        if results["distances"][0][i] < 1.5:
+        distance = results["distances"][0][i]
+        if distance < 1.5:
             meta = results["metadatas"][0][i]
             meta["chunk_id"] = results["ids"][0][i]
             matches.append({
                 "document": results["documents"][0][i],
                 "metadata": meta,
-                "distance": results["distances"][0][i]
+                "distance": distance
             })
-    print(f"[DB] Семантический поиск: найдено {len(matches)} совпадений (dist < 1.5)", flush=True)
+        else:
+            logger.debug("Чанк отфильтрован по дистанции: %.3f >= 1.5", distance)
+
+    logger.info("Поиск завершён: найдено %d совпадений (из %d запрошенных, порог дистанции < 1.5)",
+                len(matches), top_k)
     return matches

@@ -1,8 +1,11 @@
 # RAG/modules/LLM.py
-from openai import OpenAI
+import logging
 import sys
 from pathlib import Path
 
+from openai import OpenAI
+
+logger = logging.getLogger(__name__)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Конфигурация
@@ -177,7 +180,7 @@ def answer_streaming(prompt: str, enable_thinking: bool = None):
 Отвечай сразу, БЕЗ размышлений вслух.
 Начинай прямо с ответа пользователю."""
 
-    print(f"[LLM] Streaming: model={MODEL}, thinking={thinking_enabled}, prompt_len={len(prompt)}", flush=True)
+    logger.info("Streaming: model=%s, thinking=%s, prompt_len=%d", MODEL, thinking_enabled, len(prompt))
 
     try:
         stream = client.chat.completions.create(
@@ -206,7 +209,7 @@ def answer_streaming(prompt: str, enable_thinking: bool = None):
             has_think = "<think>" in full_response
             print(f"[LLM] Thinking mode: response has <think> tags: {has_think}", flush=True)
             if not has_think:
-                print(f"[LLM] WARNING: Model didn't generate <think> tags. First 200 chars: {full_response[:200]}", flush=True)
+                logger.warning("Модель не сгенерировала теги <think>. Начало ответа: %s", full_response[:200])
 
     except Exception as e:
         print(f"[LLM] ERROR: {type(e).__name__}: {str(e)}")

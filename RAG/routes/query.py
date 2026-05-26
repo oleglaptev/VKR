@@ -1,15 +1,17 @@
 # RAG/routes/query.py
+import json
+import logging
+from typing import Optional, List
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from typing import Optional, List
 
 from agent.graph import get_rag_graph
-from modules.llm_queue import get_llm_queue, init_llm_queue, is_simple_query
 from modules.auth import validate_service_token
-from config import settings
-import json
-import asyncio
+from modules.llm_queue import get_llm_queue, init_llm_queue, is_simple_query
+
+logger = logging.getLogger(__name__)
 
 # Инициализируем очередь при импорте
 init_llm_queue()

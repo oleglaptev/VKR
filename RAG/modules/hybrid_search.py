@@ -1,13 +1,17 @@
 # RAG/modules/hybrid_search.py
 """Гибридный поиск: Semantic (Chroma) + Keyword (BM25) → RRF Fusion"""
+import asyncio
+import logging
 import pickle
 import re
-import numpy as np
 from pathlib import Path
 from typing import List, Dict, Any
+
+import numpy as np
 from rank_bm25 import BM25Okapi
 from razdel import tokenize
-import asyncio
+
+logger = logging.getLogger(__name__)
 
 
 INDEX_DIR = Path("bm25_cache")
@@ -29,54 +33,89 @@ def _preprocess(text: str) -> List[str]:
     """
     text = re.sub(r'[^\w\sа-яА-ЯёЁ]', ' ', text).lower()
     tokens = [t.text for t in tokenize(text)]
-    return tokens + [f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)]
+    # Добавляем биграммы для улучшения поиска по словосочетаниям
+    bigrams = [f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)]
+    logger.debug("Токенизация: %d токенов, %d биграмм", len(tokens), len(bigrams))
+    return tokens + bigrams
 
 
 async def _load_async():
     """Асинхронно загружает сохранённый BM25-индекс из pickle-файла в кэш."""
     if _bm25_cache["index"] is None and BM25_PATH.exists():
-        loop = asyncio.get_running_loop()
-        with open(BM25_PATH, "rb") as f:
-            data = await loop.run_in_executor(None, pickle.load, f)
-        _bm25_cache.update(data)
+        logger.debug("Загрузка BM25-индекса из файла: %s", BM25_PATH)
+        try:
+            loop = asyncio.get_running_loop()
+            with open(BM25_PATH, "rb") as f:
+                data = await loop.run_in_executor(None, pickle.load, f)
+            _bm25_cache.update(data)
+            logger.info("BM25-индекс загружен: %d документов в кэше", len(_bm25_cache.get("ids", [])))
+        except Exception as e:
+            logger.warning("Ошибка загрузки BM25-индекса: %s", e)
+    else:
+        if _bm25_cache["index"] is not None:
+            logger.debug("BM25-индекс уже в памяти, загрузка пропущена")
+        else:
+            logger.debug("Файл индекса не найден: %s", BM25_PATH)
 
 
 def _save():
     """Сериализует текущее состояние BM25-кэша в pickle-файл для сохранения между перезапусками."""
-    with open(BM25_PATH, "wb") as f:
-        pickle.dump({k: v for k, v in _bm25_cache.items()}, f)
+    try:
+        logger.debug("Сохранение BM25-индекса в файл: %s", BM25_PATH)
+        with open(BM25_PATH, "wb") as f:
+            pickle.dump({k: v for k, v in _bm25_cache.items()}, f)
+        logger.info("BM25-индекс сохранён (%d документов)", len(_bm25_cache.get("ids", [])))
+    except Exception as e:
+        logger.error("Ошибка сохранения BM25-индекса: %s", e)
 
 
 def update_index():
     """Пересобирает BM25-индекс из текущих чанков Chroma. Вызывать при старте и после синхронизации документов."""
     from modules.db_utility import init_vectordb, collection
 
-    print("[Hybrid] Пересборка BM25 индекса...", flush=True)
+    logger.info("Начало пересборки BM25-индекса...")
     init_vectordb()
+
     if not collection:
+        logger.warning("Коллекция Chroma не инициализирована, пересборка индекса пропущена")
         return
 
     # Извлекаем документы и метаданные из Chroma
+    logger.debug("Извлечение документов из коллекции Chroma...")
     data = collection.get(include=["documents", "metadatas"])
-    if not data["ids"]:
+
+    if not data.get("ids"):
+        logger.warning("Коллекция пуста, очищаем BM25-кэш")
         _bm25_cache["index"] = None
+        _bm25_cache["ids"] = []
+        _bm25_cache["corpus"] = []
+        _bm25_cache["meta_map"] = {}
+        _save()
         return
 
+    logger.info("Обработка %d документов для BM25-индекса", len(data["ids"]))
+
     # Формируем корпус токенов и маппинг метаданных
-    _bm25_cache["ids "] = data["ids "]
-    _bm25_cache["corpus "] = [_preprocess(doc) for doc in data["documents "]]
-    _bm25_cache["meta_map "] = {
-        cid: {"document ": doc, "metadata ": meta}
-        for cid, doc, meta in zip(data["ids "], data["documents "], data["metadatas "])
+    logger.debug("Токенизация корпуса документов...")
+    _bm25_cache["ids"] = data["ids"]
+    _bm25_cache["corpus"] = [_preprocess(doc) for doc in data["documents"]]
+    _bm25_cache["meta_map"] = {
+        cid: {"document": doc, "metadata": meta}
+        for cid, doc, meta in zip(data["ids"], data["documents"], data["metadatas"])
     }
 
     # Инициализируем BM25-модель на основе подготовленного корпуса
-    _bm25_cache["index "] = BM25Okapi(_bm25_cache["corpus "])
-    print(f"[Hybrid] BM25 готов. Токенов в корпусе: {len(_bm25_cache['corpus'])}", flush=True)
+    logger.debug("Инициализация BM25Okapi модели...")
+    _bm25_cache["index"] = BM25Okapi(_bm25_cache["corpus"])
+
+    total_tokens = sum(len(tokens) for tokens in _bm25_cache["corpus"])
+    logger.info("BM25-индекс готов: %d документов, ~%d токенов в корпусе",
+               len(_bm25_cache["corpus"]), total_tokens)
+
     _save()
 
 
-def hybrid_search(query: str, top_k: int = 5, user_role: str = "employee") -> List[Dict[str, Any]]:
+async def hybrid_search(query: str, top_k: int = 5, user_role: str = "employee") -> List[Dict[str, Any]]:
     """Гибридный поиск с использованием Reciprocal Rank Fusion (RRF).
     Комбинирует семантический поиск (Chroma) и ключевой поиск (BM25),
     нормализует ранги и возвращает top-k релевантных фрагментов.
@@ -89,48 +128,77 @@ def hybrid_search(query: str, top_k: int = 5, user_role: str = "employee") -> Li
     Returns:
         Список словарей с документами, метаданными и дистанцией.
     """
-    from modules.db_utility import search as semantic_search, init_vectordb, collection
+    from modules.db_utility import search as semantic_search, init_vectordb
+
+    logger.debug("Запуск гибридного поиска: запрос='%s...', top_k=%d, роль=%s",
+                query[:50], top_k, user_role)
+
     init_vectordb()
-    _load_async
+
+    # Асинхронная загрузка индекса (запускаем, но не ждём — индекс может быть уже в памяти)
+    await _load_async()
+
     k_rrf = 60
     search_depth = min(top_k * 2, 12)
+    logger.debug("Параметры RRF: k=%d, search_depth=%d", k_rrf, search_depth)
 
-    # Семантический поиск через Chroma
+    # 1. Семантический поиск через Chroma
+    logger.debug("Выполнение семантического поиска (Chroma)...")
     sem_res = semantic_search(query, top_k=search_depth, user_role=user_role)
     sem_ranks = {
         r["metadata"].get("chunk_id",
                           f"doc_{r['metadata'].get('document_id', '?')}_c{r['metadata'].get('chunk_index', 0)}"): i
         for i, r in enumerate(sem_res)
     }
+    logger.debug("Семантический поиск: %d результатов", len(sem_ranks))
 
-    # Ключевой поиск через BM25
+    # 2. Ключевой поиск через BM25
     bm25_ranks = {}
     if _bm25_cache["index"] is not None:
-        scores = _bm25_cache["index"].get_scores(_preprocess(query))
+        logger.debug("Выполнение ключевого поиска (BM25)...")
+        query_tokens = _preprocess(query)
+        scores = _bm25_cache["index"].get_scores(query_tokens)
         top_idx = np.argsort(scores)[::-1][:search_depth]
         bm25_ranks = {_bm25_cache["ids"][i]: rank for rank, i in enumerate(top_idx) if scores[i] > 0}
+        logger.debug("BM25-поиск: %d результатов с положительным скором", len(bm25_ranks))
+    else:
+        logger.warning("BM25-индекс не инициализирован, используется только семантический поиск")
 
-    # Reciprocal Rank Fusion (объединение рангов)
+    # 3. Reciprocal Rank Fusion (объединение рангов)
+    logger.debug("Объединение результатов через RRF (k=%d)...", k_rrf)
     all_ids = set(sem_ranks) | set(bm25_ranks)
     fused = {}
     max_sem = search_depth
     max_bm = search_depth if _bm25_cache["index"] else top_k
+
     for cid in all_ids:
         r_sem = sem_ranks.get(cid, max_sem)
         r_bm = bm25_ranks.get(cid, max_bm)
-        fused[cid] = 1 / (k_rrf + r_sem) + 1 / (k_rrf + r_bm)
+        score = 1 / (k_rrf + r_sem) + 1 / (k_rrf + r_bm)
+        fused[cid] = score
+        logger.debug("RRF для %s: sem_rank=%d, bm25_rank=%d → score=%.4f",
+                    cid, r_sem, r_bm, score)
 
     # 4. Сортировка по финальному скорингу и сборка результатов
+    logger.debug("Сортировка %d кандидатов по финальному скорингу...", len(fused))
     results = []
     seen = set()
+
     for cid in sorted(fused, key=fused.get, reverse=True)[:top_k]:
         if cid in seen:
             continue
         seen.add(cid)
+
         if cid in sem_ranks:
+            # Результат из семантического поиска
             results.append(next(r for r in sem_res if r["metadata"].get("chunk_id") == cid))
         elif cid in _bm25_cache["meta_map"]:
+            # Результат только из BM25 (добавляем с нейтральной дистанцией)
             m = _bm25_cache["meta_map"][cid]
             results.append({"document": m["document"], "metadata": m["metadata"], "distance": 0.0})
-    print(f"[Hybrid] Поиск RRF завершён. Найдено {len(results)} релевантных фрагментов", flush=True)
+        else:
+            logger.debug("Чанк %s не найден ни в одном источнике, пропущен", cid)
+
+    logger.info("Гибридный поиск завершён: возвращено %d результатов (из %d кандидатов)",
+               len(results), len(fused))
     return results

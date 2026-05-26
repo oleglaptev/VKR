@@ -1,15 +1,18 @@
 # RAG/routes/sync.py
+import logging
+from enum import Enum
+from pathlib import Path
+from typing import Optional
+
+import requests
 from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Query
 from pydantic import BaseModel
-from typing import Optional
-from datetime import datetime
-from modules.db_utility import sync_document_version, init_vectordb
-from modules.auth import validate_service_token
+
 from config import settings
-import requests
-from enum import Enum
-import io
-from pathlib import Path
+from modules.auth import validate_service_token
+from modules.db_utility import sync_document_version, init_vectordb
+
+logger = logging.getLogger(__name__)
 
 # Статусы синхронизации
 class SyncStatus(str, Enum):
