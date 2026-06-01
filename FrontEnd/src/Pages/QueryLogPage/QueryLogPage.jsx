@@ -31,7 +31,7 @@ const Title = styled.h1`
   margin-bottom: 2rem;
   font-weight: 600;
   padding-bottom: 1rem;
-  border-bottom: 1px solid var(--primasy-stroke-1);
+  border-bottom: 1px solid var(--primary-stroke-1);
 `;
 
 const ContentWrapper = styled.div`

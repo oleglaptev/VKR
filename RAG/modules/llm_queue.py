@@ -3,6 +3,7 @@ import asyncio
 import logging
 import re
 import uuid
+import time
 from concurrent.futures import Executor
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, Set
@@ -494,7 +495,9 @@ class LLMQueue:
                     "llm_messages": [],
                     "response_chunks": [],
                     "final_response": "",
-                    "sources": []
+                    "sources": [],
+                    "trace_id": request.id,
+                    "_start_time": time.time()
                 }
 
                 try:
@@ -513,11 +516,23 @@ class LLMQueue:
                                 request.add_chunk(chunk_data.content)
 
                         # 🏁 Ловим завершение генерации
-                        elif event["event"] == "on_chain_end" and event["name"] == "generate":
+                        elif event["event"] == "on_chain_end":
+                            # Собираем данные из узлов по мере их завершения
                             output = event["data"].get("output", {})
-                            request.response = output.get("final_response", request.response)
-                            request.sources = output.get("sources", [])
-                            break
+
+                            if event["name"] == "generate":
+                                final_resp = output.get("final_response")
+                                if final_resp:
+                                    request.response = final_resp
+                                out_sources = output.get("sources") or []
+                                if out_sources and not request.sources:
+                                    request.sources = out_sources
+                                out_chunks = output.get("chunks") or []
+                                if out_chunks and not getattr(request, "_chunks", None):
+                                    request._chunks = out_chunks
+                            # ✅ ВАЖНО: прерываемся ТОЛЬКО после log_metrics (гарантия записи метрик)
+                            if event["name"] == "log_metrics":
+                                break
 
                     # 4. Финализация
                     if not request.cancelled:

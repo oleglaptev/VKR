@@ -1,7 +1,8 @@
 #!/bin/bash
+#RAG/entrypoint.sh
 set -e
 
-echo "[RAG] Starting RAG service..."
+echo "[RAG] Запуск RAG-системы..."
 
 # Проверяем и гарантируем доступность embedding модели (используем cache_folder)
 EMBEDDING_MODEL="intfloat/multilingual-e5-base"

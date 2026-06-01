@@ -25,7 +25,7 @@ class Settings:
         # === LLM ===
         self.LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434")
         self.LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
-        self.LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:1.7b")
+        self.LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:4b")
         self.LLM_WORKERS = int(os.getenv("LLM_WORKERS", "2"))
         # Thinking mode для Qwen3: True = модель "думает" вслух, False = добавляет /no_think
         self.LLM_ENABLE_THINKING = os.getenv("LLM_ENABLE_THINKING", "false").lower() == "true"

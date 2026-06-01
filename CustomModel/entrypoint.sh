@@ -7,7 +7,7 @@ OLLAMA_PID=$!
 echo "[OLLAMA] Waiting for server to start..."
 sleep 5
 
-MAIN_MODEL="${LLM_MODEL:-qwen2.5:3b}"
+MAIN_MODEL="${LLM_MODEL:-qwen3:4b}"
 
 # Проверяем и подтягиваем основную модель
 if ! ollama list 2>/dev/null | grep -q "$MAIN_MODEL"; then

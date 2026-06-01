@@ -1,128 +1,120 @@
 # RAG/modules/metrics.py
-'''
+import json
 import logging
-import sqlite3
 import time
-from contextlib import contextmanager
+import threading
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Dict, Any, List
+from collections import defaultdict
+from collections import Counter
 
 logger = logging.getLogger(__name__)
 
-METRICS_DB = Path("/app/metrics/rag_metrics.db")
+METRICS_DIR = Path("logs")
+METRICS_FILE = METRICS_DIR / "rag_metrics.jsonl"
+_lock = threading.Lock()
 
+def init_metrics_dir() -> None:
+    METRICS_DIR.mkdir(exist_ok=True)
 
-@contextmanager
-def get_metrics_db():
-    """Контекстный менеджер для безопасного доступа к БД метрик."""
-    METRICS_DB.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(str(METRICS_DB), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-    finally:
-        conn.close()
+def _calculate_heuristics(state: Dict[str, Any]) -> Dict[str, float]:
+    """Лёгкие эвристики на основе текущего состояния (замена Ragas/DeepEval для старта)."""
+    chunks = len(state.get("chunks", []))
+    sources = len(state.get("sources", []))
+    resp = state.get("final_response", "").strip()
 
+    # 1. Context Precision (доля источников, попавших в финал)
+    # Если источников нет, но ответ есть (например, приветствие) - ставим 1.0
+    if not chunks:
+        ctx_prec = 1.0 if len(resp) > 10 else 0.0
+    else:
+        cited_sources = sum(1 for s in sources if s.get("title", "") and s["title"] in resp)
+        # Если LLM ответил, но не процитировал (например, это personal_data), считаем это нормой
+        ctx_prec = cited_sources / len(sources) if sources else (1.0 if len(resp) > 50 else 0.0)
 
-def init_metrics_schema():
-    """Создаёт таблицы для хранения метрик (вызывать при старте)."""
-    with get_metrics_db() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS query_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            trace_id TEXT NOT NULL,
-            query TEXT NOT NULL,
-            user_role TEXT,
-            classification TEXT,
-            chunks_retrieved INTEGER DEFAULT 0,
-            response_length INTEGER DEFAULT 0,
-            retrieval_latency_ms REAL,
-            generation_latency_ms REAL,
-            total_latency_ms REAL,
-            context_precision REAL,
-            faithfulness_score REAL,
-            answer_relevance REAL,
-            error_message TEXT,
-            timestamp REAL NOT NULL
-        )""")
-        conn.execute("""CREATE INDEX IF NOT EXISTS idx_timestamp 
-                       ON query_logs(timestamp)""")
-        conn.execute("""CREATE INDEX IF NOT EXISTS idx_trace 
-                       ON query_logs(trace_id)""")
-        conn.commit()
-    logger.info("Schema метрик инициализирована: %s", METRICS_DB)
+    # 2. Faithfulness (есть ли факты/цитаты, нет ли "не могу ответить")
+    has_content = len(resp) > 50
+    has_refusal = any(p in resp.lower() for p in ["не могу ответить", "нет информации", "обратитесь в hr"])
+    has_citation = any(s.get("title", "") in resp for s in state.get("sources", []))
+    faithfulness = 0.0
+    if has_content and not has_refusal:
+        faithfulness = 0.9 if (sources == 0 or has_citation) else 0.5
 
+    # 3. Answer Relevance (ответ прямой, без лишних вопросов)
+    is_direct = not resp.endswith("?") and len(resp.splitlines()) <= 15
+    answer_rel = 0.8 if (has_content and is_direct) else 0.5
 
-def log_query_metrics(
-        trace_id: str,
-        query: str,
-        user_role: str,
-        classification: str,
-        chunks_retrieved: int,
-        response_length: int,
-        retrieval_ms: float,
-        generation_ms: float,
-        total_ms: float,
-        context_precision: Optional[float] = None,
-        faithfulness: Optional[float] = None,
-        answer_relevance: Optional[float] = None,
-        error: Optional[str] = None
-):
-    """Записывает метрики одного запроса в БД."""
-    with get_metrics_db() as conn:
-        conn.execute("""
-            INSERT INTO query_logs VALUES (
-                NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            )
-        """, (
-            trace_id, query, user_role, classification,
-            chunks_retrieved, response_length,
-            retrieval_ms, generation_ms, total_ms,
-            context_precision, faithfulness, answer_relevance,
-            error, time.time()
-        ))
-        conn.commit()
+    return {
+        "context_precision": round(ctx_prec, 3),
+        "faithfulness": round(faithfulness, 3),
+        "answer_relevance": round(answer_rel, 3)
+    }
 
+def log_metrics(state: Dict[str, Any]) -> None:
+    """Атомарно записывает одну сессию в JSONL."""
+    init_metrics_dir()
 
-def get_metrics_summary(hours: int = 24) -> Dict[str, Any]:
-    """Возвращает агрегированные метрики за последние N часов."""
+    start = state.get("_start_time", time.time())
+    retrieval_ms = state.get("retrieval_latency_ms", 0)
+    generation_ms = state.get("generation_latency_ms", 0)
+    total_ms = (time.time() - start) * 1000
+
+    metrics = _calculate_heuristics(state)
+    resp = state.get("final_response", "")
+
+    record = {
+        "timestamp": time.time(),
+        "iso_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "trace_id": state.get("trace_id", "unknown"),
+        "query": state.get("query", "")[:300],
+        "classification": state.get("classification", ""),
+        "user_role": state.get("user_role", "employee"),
+        "chunks_retrieved": len(state.get("chunks", [])),
+        "unique_sources": len(state.get("sources", [])),
+        "response_length": len(resp),
+        "retrieval_ms": round(retrieval_ms, 2),
+        "generation_ms": round(generation_ms, 2),
+        "total_ms": round(total_ms, 2),
+        **metrics,
+        "error": state.get("error")
+    }
+
+    with _lock:
+        with open(METRICS_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+def load_metrics(hours: int = 24) -> List[Dict[str, Any]]:
+    """Загружает метрики за последние N часов."""
+    if not METRICS_FILE.exists():
+        return []
+
     cutoff = time.time() - (hours * 3600)
-    with get_metrics_db() as conn:
-        # Общая статистика
-        total = conn.execute("""
-            SELECT COUNT(*) as cnt,
-                   AVG(total_latency_ms) as avg_latency,
-                   AVG(context_precision) as avg_precision,
-                   AVG(faithfulness_score) as avg_faith
-            FROM query_logs 
-            WHERE timestamp > ? AND error_message IS NULL
-        """, (cutoff,)).fetchone()
+    records = []
+    with open(METRICS_FILE, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+                if rec.get("timestamp", 0) >= cutoff:
+                    records.append(rec)
+            except json.JSONDecodeError:
+                continue
+    return records
 
-        # Статистика по классификациям
-        by_class = conn.execute("""
-            SELECT classification, COUNT(*) as cnt,
-                   AVG(total_latency_ms) as avg_latency
-            FROM query_logs 
-            WHERE timestamp > ?
-            GROUP BY classification
-        """, (cutoff,)).fetchall()
+def get_summary(hours: int = 24) -> Dict[str, Any]:
+    """Возвращает агрегированную статистику."""
+    data = load_metrics(hours)
+    if not data:
+        return {"message": "Нет данных за период", "count": 0}
 
-        # Топ медленных запросов
-        slow_queries = conn.execute("""
-            SELECT query, total_latency_ms, classification
-            FROM query_logs 
-            WHERE timestamp > ? AND error_message IS NULL
-            ORDER BY total_latency_ms DESC
-            LIMIT 5
-        """, (cutoff,)).fetchall()
-
-        return {
-            "period_hours": hours,
-            "total_queries": total["cnt"] or 0,
-            "avg_latency_ms": round(total["avg_latency"] or 0, 2),
-            "avg_context_precision": round(total["avg_precision"] or 0, 3),
-            "avg_faithfulness": round(total["avg_faith"] or 0, 3),
-            "by_classification": [dict(r) for r in by_class],
-            "slowest_queries": [dict(r) for r in slow_queries]
-        }
-
-'''
+    n = len(data)
+    classification_dist = dict(Counter(d["classification"] for d in data))
+    return {
+        "period_hours": hours,
+        "total_queries": n,
+        "avg_total_ms": round(sum(d["total_ms"] for d in data) / n, 2),
+        "avg_context_precision": round(sum(d["context_precision"] for d in data) / n, 3),
+        "avg_faithfulness": round(sum(d["faithfulness"] for d in data) / n, 3),
+        "avg_answer_relevance": round(sum(d["answer_relevance"] for d in data) / n, 3),
+        "errors_count": sum(1 for d in data if d.get("error")),
+        "classification_dist": classification_dist,
+    }

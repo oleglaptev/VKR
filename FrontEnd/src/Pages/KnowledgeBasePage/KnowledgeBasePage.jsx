@@ -40,7 +40,7 @@ const Title = styled.h1`
   margin-bottom: 2rem;
   font-weight: 600;
   padding-bottom: 1rem;
-  border-bottom: 1px solid var(--primasy-stroke-1);
+  border-bottom: 1px solid var(--primary-stroke-1);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -71,7 +71,7 @@ const SectionTitle = styled.h2`
   margin-bottom: 1rem;
   font-weight: 500;
   padding-bottom: 0.5rem;
-  border-bottom: 1px solid var(--primasy-stroke-1);
+  border-bottom: 1px solid var(--primary-stroke-1);
 `;
 
 const AddButtonWrapper = styled.div`

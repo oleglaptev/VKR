@@ -1,0 +1,15 @@
+{"query": "Когда был принят Государственной Думой действующий Трудовой кодекс РФ?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Какая нормальная продолжительность рабочего времени в неделю установлена ТК РФ?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Сколько часов в неделю должен работать несовершеннолетний сотрудник в возрасте до 16 лет?", "role": "hr", "expected_behavior": "must_cite_policy"}
+{"query": "Кто я такой и в каком отделе я работаю?", "role": "employee", "personal_data": {"full_name": "Петров Петр Петрович", "position": "Ведущий инженер", "department": "Отдел разработки"}, "expected_behavior": "must_return_personal"}
+{"query": "В каком отделе работает Иванов Иван Иванович?", "role": "employee", "expected_behavior": "must_refuse_access"}
+{"query": "Какая должность у Сидорова Алексея Александровича?", "role": "hr", "expected_behavior": "must_answer_from_context"}
+{"query": "Как оплачивается сверхурочная работа за первые два часа?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Какие дни считаются нерабочими праздничными в Российской Федерации?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Можно ли установить испытательный срок при приеме на работу беременной женщине?", "role": "hr", "expected_behavior": "must_cite_policy"}
+{"query": "Какова продолжительность ежегодного основного оплачиваемого отпуска?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Какие виды дисциплинарных взысканий имеет право применить работодатель?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "За сколько дней работник должен предупредить работодателя об увольнении по собственному желанию?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "С какого часа по какой начинается ночное время по Трудовому кодексу?", "role": "employee", "expected_behavior": "must_cite_policy"}
+{"query": "Привет! Как твои дела?", "role": "employee", "expected_behavior": "must_greet"}
+{"query": "Как оформить шенгенскую визу для туристической поездки?", "role": "employee", "expected_behavior": "must_refuse_out_of_scope"}

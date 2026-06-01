@@ -1,19 +1,19 @@
 :root{
-    --primary-black-1: rgba(26, 29, 36, 1);
-    --primary-black-2: rgba(35, 38, 48, 1);
-    --primary-black-3: rgba(44, 47, 58, 1);
+    --primary-black-1: rgba(249, 246, 240, 1);
+    --primary-black-2: rgba(244, 241, 235, 1);
+    --primary-black-3: rgba(237, 233, 225, 1);
 
-    --primasy-stroke-1: rgba(69, 61, 61, 1);
+    --primary-stroke-1: rgba(217, 212, 202, 1);
 
-    --primary-white-1: rgba(255, 255, 255, 1);
+    --primary-white-1: rgba(0, 0, 0, 1);
 
-    --secondary-orange-1: rgba(219, 101, 75, 1);
-    --secondary-red-1: rgba(205, 5, 27, 1);
+    --secondary-orange-1: rgba(212, 147, 114, 1);
+    --secondary-red-1: rgba(194, 80, 74, 1);
 
     /* Дополнительные цвета */
-    --accent-green: #27ae60;
-    --accent-purple: #9b59b6;
-    --text-secondary: #95a5a6;
+    --accent-green: rgba(58, 143, 92, 1);
+    --accent-purple: rgba(138, 107, 158, 1);
+    --text-secondary: rgba(140, 133, 125, 1)
 }
 
 *{

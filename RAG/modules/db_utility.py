@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Optional  # Добавляем для type hints
 
 import chromadb
 import numpy as np
@@ -116,7 +117,8 @@ def sync_document_version(
         content=None,
         file_path=None,
         effective_date=None,
-        access_level: str = "all"
+        access_level: str = "all",
+        is_latest: bool = True  # Флаг что эта версия последняя (актуальная)
 ) -> int:
     """Синхронизирует конкретную версию документа в векторной базе данных.
     Разбивает контент на семантические чанки, удаляет старые чанки версии,
@@ -160,17 +162,32 @@ def sync_document_version(
         # Удаление старых чанков текущей версии
         try:
             logger.debug("Поиск старых чанков для удаления (doc_id=%d, ver_id=%d)", document_id, version_id)
-            old_chunks = collection.get(
-                where={"$and": [
-                    {"document_id": {"$eq": document_id}},
-                    {"version_id": {"$eq": version_id}}
-                ]}
-            )
-            if old_chunks.get("ids"):
-                collection.delete(ids=old_chunks["ids"])
-                logger.info("Удалено %d устаревших чанков", len(old_chunks["ids"]))
+            # Если это новая актуальная версия - удаляем ВСЕ предыдущие версии этого документа
+            if is_latest:
+                old_chunks = collection.get(
+                    where={
+                        "$and": [
+                            {"document_id": {"$eq": document_id}},
+                            {"version_id": {"$ne": version_id}}  # Все версии кроме текущей
+                        ]
+                    }
+                )
+                if old_chunks.get("ids"):
+                    collection.delete(ids=old_chunks["ids"])
+                    print(f"[SYNC] Deleted {len(old_chunks['ids'])} chunks from old versions")
             else:
-                logger.debug("Устаревшие чанки не найдены, удаление не требуется")
+                # Удаляем только чанки этой конкретной версии (для не-актуальных версий)
+                old_chunks = collection.get(
+                    where={
+                        "$and": [
+                            {"document_id": {"$eq": document_id}},
+                            {"version_id": {"$eq": version_id}}
+                        ]
+                    }
+                )
+                if old_chunks.get("ids"):
+                    collection.delete(ids=old_chunks["ids"])
+                    logger.info("Удалено %d устаревших чанков", len(old_chunks["ids"]))
         except Exception as e:
             logger.warning("Ошибка при удалении старых чанков: %s", e)
 
@@ -184,6 +201,7 @@ def sync_document_version(
             "source": file_path or "content_only",
             "effective_date": effective_date or datetime.now().isoformat(),
             "access_level": access_level,
+            "is_latest": is_latest
         } for i in range(len(chunks))]
 
         # Вставка чанков в Chroma
@@ -261,18 +279,22 @@ def get_available_documents(user_role: str = "employee"):
         return []
 
 
-def search(query: str, top_k: int = 5, user_role: str = "employee"):
-    """
-    Семантический поиск в Chroma с фильтрацией по уровню доступа и дистанции.
-    Кодирует запрос, применяет фильтр доступа, возвращает совпадения с расстоянием < 1.5.
+def search(query: str, top_k: int = 5, user_role: str = "employee", version_id: Optional[int] = None):
+    """Семантический поиск в Chroma с фильтрацией по уровню доступа и версии.
 
-    Args:
-        query: Поисковый запрос.
-        top_k: Максимальное количество результатов.
-        user_role: Роль пользователя для фильтрации доступа.
+    Параметры:
+    - query: поисковый запрос
+    - top_k: максимальное количество результатов
+    - user_role: роль пользователя (admin, hr, employee)
+    - version_id: ID версии для поиска (None = искать только по актуальной версии)
 
-    Returns:
-        Список найденных чанков с метаданными и дистанцией.
+    Логика доступа:
+    - admin/hr: видит все документы (all + hr_only)
+    - employee: видит только all
+
+    Логика версий:
+    - version_id=None: поиск только по последней версии (is_latest=True)
+    - version_id=N: поиск по конкретной версии
     """
     logger.debug("Поиск: запрос='%s...', top_k=%d, роль=%s", query[:50], top_k, user_role)
 
@@ -284,10 +306,23 @@ def search(query: str, top_k: int = 5, user_role: str = "employee"):
 
     # Определяем фильтр по уровню доступа
     if user_role in ("admin", "hr"):
-        where_filter = None
+        access_filter = None
     else:
-        where_filter = {"access_level": {"$eq": "all"}}
+        access_filter = {"access_level": {"$eq": "all"}}
+    if version_id is not None:
+        # Поиск по конкретной версии
+        version_filter = {"version_id": {"$eq": version_id}}
+    else:
+        # Поиск только по актуальной версии (is_latest=True)
+        version_filter = {"is_latest": {"$eq": True}}
 
+        # Комбинируем фильтры
+    if access_filter is not None:
+        where_filter = {
+            "$and": [access_filter, version_filter]
+        }
+    else:
+        where_filter = version_filter
     # Выполнение запроса к коллекции
     logger.debug("Выполнение векторного поиска в коллекции...")
     results = collection.query(

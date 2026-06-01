@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from modules.llm_queue import get_llm_queue, init_llm_queue
 
 # ═══════════════════════════════════════════════════════════════
 # Настройки HuggingFace:
@@ -159,16 +160,19 @@ async def lifespan(app: FastAPI):
         print("[RAG] 🔄 Building/Hydrating BM25 hybrid index...", flush=True)
         update_index()
         print("[RAG] ✅ Hybrid search ready.", flush=True)
+        init_llm_queue()
+        asyncio.create_task(get_llm_queue().process_queue())
+        print("[RAG] ✅ LLM Queue worker started.", flush=True)
     except Exception as e:
         print(f"[RAG] Startup warning: {e}", flush=True)
+    _cleanup_task = asyncio.create_task(periodic_cache_cleanup())
     yield
 
     # Shutdown - корректно завершаем executor и cleanup task
     print("[RAG] Shutting down...", flush=True)
-    if _cleanup_task:
-        _cleanup_task.cancel()
-    if _executor:
-        _executor.shutdown(wait=False)
+    if _cleanup_task: _cleanup_task.cancel()
+    if _executor: _executor.shutdown(wait=False)
+    get_llm_queue().stop()
 
 
 # Приложение FastAPI

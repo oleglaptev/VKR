@@ -10,6 +10,7 @@ from openai import AsyncOpenAI
 from modules.hybrid_search import hybrid_search
 from modules.LLM import SYSTEM_MESSAGE, LLM_OPTIONS, MODEL
 from modules.db_utility import get_available_documents
+from modules.metrics import log_metrics
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -48,14 +49,19 @@ class AgentState(TypedDict):
     response_chunks: List[str]
     final_response: str
     sources: List[Dict[str, Any]]
+
+    retrieval_latency_ms: float = 0.0
+    generation_latency_ms: float = 0.0
+
     employee_directory: Optional[List[Dict[str, Any]]] = None
     rewritten_query: Optional[str] = None
     retry_count: int = 0
     validation_passed: bool = False
-    trace_id: str  # Уникальный ID сессии (генерировать в routes)
-    _start_time: float = 0.0  # Внутреннее поле для замера
+    trace_id: str
+    _start_time: float = 0.0
     _retrieval_start: float = 0.0
     _generation_start: float = 0.0
+    need_clarification: bool = False
 
 
 
@@ -167,8 +173,15 @@ async def fetch_context(state: AgentState) -> dict:
             if doc_id not in unique:
                 unique[doc_id] = c["metadata"]
         logger.info("Контекст загружен. Чанков: %d, Док.: %d", len(chunks), len(docs))
-        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
-        return {"chunks": chunks, "sources": list(unique.values()), "retrieval_latency_ms": retrieval_ms }
+        # ✅ Пустой результат → идём во fallback, а не возвращаемся сразу
+        if not chunks:
+            logger.warning("Поиск не вернул результатов для запроса: %s",
+                           state.get("rewritten_query", state["query"])[:50])
+            retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
+            return {
+                "chunks": [], "sources": [], "available_documents": [],
+                "need_clarification": True,
+                "retrieval_latency_ms": retrieval_ms}
 
     elif cls == "doc_list":
         docs = await asyncio.to_thread(get_available_documents, user_role=state["user_role"])
@@ -188,8 +201,10 @@ async def fetch_context(state: AgentState) -> dict:
             "need_clarification": True,
             "retrieval_latency_ms": retrieval_ms
         }
+    # Для остальных классификаций (personal, employee_lookup, greeting)
     retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
-    return {"chunks": chunks, "sources": [], "available_documents": [], "retrieval_latency_ms": retrieval_ms}
+    return {"chunks": chunks, "sources": [], "available_documents": [],
+            "retrieval_latency_ms": retrieval_ms}
 
 
 def format_prompt(state: AgentState) -> dict:
@@ -206,12 +221,19 @@ def format_prompt(state: AgentState) -> dict:
     # Инжект персональных данных или блокировка доступа к коллегам
     if cls == "personal" and state["personal_data"]:
         pd = state["personal_data"]
-        block = "=== ВАШИ ЛИЧНЫЕ ДАННЫЕ ===\n"
-        block += f"ФИО: {pd.get('full_name', 'Не указано')}\n"
-        block += f"Должность: {pd.get('position', 'Не указана')}\n"
-        block += f"Отдел: {pd.get('department', 'Не указан')}\n"
-        block += "Используйте эти данные ТОЛЬКО если сотрудник спрашивает о себе.\n"
-        messages.append({"role": "user", "content": block})
+        # ✅ НОВОЕ: инжектим ТОЛЬКО если есть хоть какие-то реальные данные
+        has_real_data = any([
+            pd.get("full_name"),
+            pd.get("position"),
+            pd.get("department")
+        ])
+        if has_real_data:
+            block = "=== ВАШИ ЛИЧНЫЕ ДАННЫЕ ===\n"
+            block += f"ФИО: {pd.get('full_name', 'Не указано')}\n"
+            block += f"Должность: {pd.get('position', 'Не указана')}\n"
+            block += f"Отдел: {pd.get('department', 'Не указан')}\n"
+            block += "Используйте эти данные ТОЛЬКО если сотрудник спрашивает о себе.\n"
+            messages.append({"role": "user", "content": block})
 
     elif cls == "employee_lookup":
         if role in ("hr", "admin") and state.get("employee_directory"):
@@ -288,9 +310,12 @@ async def generate_response(state: AgentState) -> dict:
             final_text += text
     logger.info("Генерация завершена. Ответ: %d символов", len(final_text))
     generation_latency_ms = (time.time() - state["_generation_start"]) * 1000
-    return {"response_chunks": chunks_collected,
-            "final_response": final_text,
-            "generation_latency_ms": generation_latency_ms}
+    return {
+        "response_chunks": chunks_collected,
+        "final_response": final_text,
+        "sources": state.get("sources", []),
+        "generation_latency_ms": generation_latency_ms,
+    }
 
 
 def validate_response(state: AgentState) -> dict:
@@ -320,41 +345,9 @@ def route_after_validate(state: AgentState) -> str:
         return "rewrite"
     return "__end__"  # Завершение графа
 
-'''
-async def log_metrics_node(state: AgentState) -> dict:
-    """Финальный узел: записывает метрики в БД."""
-    try:
-        total_ms = (time.time() - state.get("_start_time", time.time())) * 1000
-        retrieval_ms = state.get("retrieval_latency_ms", 0)
-        generation_ms = state.get("generation_latency_ms", 0)
-
-        # Простая эвристика для context_precision (замените на ragas позже)
-        chunks = len(state.get("chunks", []))
-        sources = len(state.get("sources", []))
-        context_prec = min(1.0, sources / max(1, chunks)) if chunks > 0 else 0.0
-
-        # Faithfulness: эвристика по наличию источников и длине ответа
-        resp = state.get("final_response", "")
-        faith = 0.9 if (sources > 0 and len(resp) > 100 and "не могу" not in resp.lower()) else 0.5
-
-        log_query_metrics(
-            trace_id=state["trace_id"],
-            query=state["query"][:500],  # Обрезаем длинные запросы
-            user_role=state["user_role"],
-            classification=state["classification"],
-            chunks_retrieved=len(state.get("chunks", [])),
-            response_length=len(resp),
-            retrieval_ms=retrieval_ms,
-            generation_ms=generation_ms,
-            total_ms=total_ms,
-            context_precision=context_prec,
-            faithfulness=faith,
-            answer_relevance=0.8 if not resp.endswith("?") else 0.6
-        )
-    except Exception as e:
-        logger.warning("Ошибка логирования метрик: %s", e)
-    return {}  # Не меняем state
-'''
+def log_metrics_node(state: AgentState) -> dict:
+    log_metrics(state)
+    return {}
 
 def build_rag_graph():
     """Создаёт и компилирует динамический граф LangGraph с условными ветками и памятью."""
@@ -367,10 +360,11 @@ def build_rag_graph():
     builder.add_node("generate", generate_response)
     builder.add_node("rewrite", rewrite_query)
     builder.add_node("validate", validate_response)
-    #builder.add_node("log_metrics", log_metrics_node)
+    builder.add_node("log_metrics", log_metrics_node)
 
     # Линейный старт
     builder.add_edge(START, "classify")
+    builder.add_edge("generate", "validate")
 
     # Условные ветки после классификации
     builder.add_conditional_edges(
@@ -389,10 +383,9 @@ def build_rag_graph():
     builder.add_conditional_edges(
         "validate",
         route_after_validate,
-        {"rewrite": "rewrite", "__end__": END}
+        {"rewrite": "rewrite", "__end__": "log_metrics"}  # Успех → логирование
     )
-
-    #builder.add_edge("log_metrics", END)
+    builder.add_edge("log_metrics", END)
 
     # Активируем Checkpointer для сохранения сессий
     from langgraph.checkpoint.memory import MemorySaver

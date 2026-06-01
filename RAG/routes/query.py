@@ -1,6 +1,7 @@
 # RAG/routes/query.py
 import json
 import logging
+import time
 from typing import Optional, List
 
 from fastapi import APIRouter, HTTPException, Request
@@ -144,7 +145,8 @@ async def sse_answer(request: Request, query_request: QueryRequest):
         "query": query_request.query,
         "context": [msg.dict() for msg in query_request.context] if query_request.context else [],
         "personal_data": query_request.personal_data.dict() if query_request.personal_data else None,
-        "user_role": "employee",
+        "user_role": (query_request.personal_data.role if query_request.personal_data
+              and query_request.personal_data.role else "employee"),
         "enable_thinking": query_request.enable_thinking,
         "employee_directory": [emp.dict() for emp in
                                query_request.employee_directory] if query_request.employee_directory else [],
@@ -154,7 +156,9 @@ async def sse_answer(request: Request, query_request: QueryRequest):
         "llm_messages": [],
         "response_chunks": [],
         "final_response": "",
-        "sources": []
+        "sources": [],
+        "trace_id": f"req_{time.time():.0f}_{hash(query_request.query) % 10000}",
+        "_start_time": time.time()
     }
 
     async def event_generator():

@@ -5,7 +5,7 @@ set -e
 ollama serve &
 sleep 10
 
-MAIN_MODEL="${LLM_MODEL:-qwen2.5:3b}"
+MAIN_MODEL="${LLM_MODEL:-qwen3:4b}"
 
 echo "[PREP] Pulling main model: $MAIN_MODEL"
 ollama pull "$MAIN_MODEL"

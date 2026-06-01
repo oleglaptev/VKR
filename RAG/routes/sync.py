@@ -13,7 +13,6 @@ from modules.auth import validate_service_token
 from modules.db_utility import sync_document_version, init_vectordb
 
 logger = logging.getLogger(__name__)
-
 # Статусы синхронизации
 class SyncStatus(str, Enum):
     PENDING = "pending"
@@ -84,7 +83,8 @@ async def sync_document(
             title=title,
             content=None,
             file_path=str(temp_file_path),
-            access_level=access_level
+            access_level=access_level,
+            is_latest=True
         )
         print(f"[Sync] Индексация завершена. Создано {chunks_created} чанков", flush=True)
         chunks_created = chunks_created if isinstance(chunks_created, int) else 0
@@ -108,12 +108,20 @@ async def sync_document(
                 "callback_token": callback_token
             }
 
-            resp = requests.post(cb_url, json=callback_payload, timeout=10)
+            resp = requests.post(cb_url, json=callback_payload, timeout=30)
             print(f"[RAG_SYNC] Callback отправлен: {resp.status_code}", flush=True)
         except Exception as e:
             print(f"[RAG_SYNC] Callback ошибка: {e}")
 
         print(f"[Sync] Callback отправлен в Backend", flush=True)
+        _document_cache[document_id] = {
+            "document_id": document_id,
+            "version_id": version_id,
+            "title": title,
+            "chunks_created": chunks_created,
+            "access_level": access_level,
+            "filename": file.filename,
+        }
         return SyncDocumentResponse(
             success=True,
             document_id=document_id,
@@ -247,4 +255,61 @@ async def list_indexed_documents(
         }
 
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/sync/document/{document_id}/versions")
+async def get_document_versions(
+    document_id: int,
+    service_token: str = Query(..., description="Service token for authentication")
+):
+    """Получить список всех версий документа в ChromaDB
+
+    Возвращает информацию о каждой версии: version_id, количество чанков, is_latest
+    """
+    validate_service_token(service_token)
+
+    try:
+        collection = init_vectordb()
+        document_id = int(document_id)
+
+        # Получаем все чанки для этого документа
+        results = collection.get(
+            where={"document_id": {"$eq": document_id}},
+            include=["metadatas"]
+        )
+
+        if not results.get("ids"):
+            return {
+                "success": True,
+                "document_id": document_id,
+                "versions": [],
+                "count": 0
+            }
+
+        # Группируем по version_id
+        version_info = {}
+        for i, meta in enumerate(results.get("metadatas", [])):
+            if meta and "version_id" in meta:
+                vid = meta["version_id"]
+                if vid not in version_info:
+                    version_info[vid] = {
+                        "version_id": vid,
+                        "title": meta.get("title", ""),
+                        "chunks_count": 0,
+                        "is_latest": meta.get("is_latest", False),
+                        "effective_date": meta.get("effective_date", "")
+                    }
+                version_info[vid]["chunks_count"] += 1
+
+        versions_list = sorted(version_info.values(), key=lambda v: v["version_id"])
+
+        return {
+            "success": True,
+            "document_id": document_id,
+            "versions": versions_list,
+            "count": len(versions_list)
+        }
+
+    except Exception as e:
+        print(f"[GET_VERSIONS] ERROR: {e}")
         raise HTTPException(status_code=500, detail=str(e))
