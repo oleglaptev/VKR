@@ -4,12 +4,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-import requests
-from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Query
+from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Query, Depends
 from pydantic import BaseModel
 
 from config import settings
-from modules.auth import validate_service_token
+from modules.auth import validate_service_token, require_service_token
 from modules.db_utility import sync_document_version, init_vectordb
 
 logger = logging.getLogger(__name__)
@@ -51,16 +50,16 @@ async def sync_document(
     document_id: int = Form(...),
     version_id: int = Form(...),
     title: str = Form(...),
-    service_token: str = Form(...),
     callback_token: str = Form(...),
-    access_level: str = Form("all"),  # Уровень доступа: all, hr_only, admin_only
-    file: UploadFile = File(...)
+    access_level: str = Form("all"),
+    file: UploadFile = File(...),
+    token: str = Depends(require_service_token)
 ):
     """Синхронизирует документ версию в Chroma"""
     print(f"[RAG_SYNC] Document {document_id}, Version {version_id}, access_level={access_level}, File: {file.filename}")
 
     try:
-        validate_service_token(service_token)
+        validate_service_token(token)
 
         content = await file.read()
         print(f"[Sync] Файл получен: {file.filename} ({len(content):,} байт)", flush=True)
@@ -108,7 +107,9 @@ async def sync_document(
                 "callback_token": callback_token
             }
 
-            resp = requests.post(cb_url, json=callback_payload, timeout=30)
+            import httpx
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(cb_url, json=callback_payload, timeout=30)
             print(f"[RAG_SYNC] Callback отправлен: {resp.status_code}", flush=True)
         except Exception as e:
             print(f"[RAG_SYNC] Callback ошибка: {e}")

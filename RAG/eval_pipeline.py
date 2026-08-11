@@ -11,7 +11,13 @@ from dotenv import load_dotenv
 load_dotenv()
 # === НАСТРОЙКИ (подставьте свои значения из .env) ===
 RAG_API_URL = os.getenv("RAG_URL", "http://localhost:9000")
-SERVICE_TOKEN = os.getenv("RAG_SERVICE_TOKEN", "secret_rag_token_12345")
+SERVICE_TOKEN = os.getenv("RAG_SERVICE_TOKEN")
+if not SERVICE_TOKEN:
+    raise ValueError(
+        "RAG_SERVICE_TOKEN не установлен в переменных окружения!\n"
+        "Добавьте его в .env файл или экспортируйте:\n"
+        "  export RAG_SERVICE_TOKEN=your_secure_token_here"
+    )
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434")
 JUDGE_MODEL = os.getenv("LLM_MODEL", "qwen3:1.7b")
 
@@ -185,16 +191,25 @@ def parse_judge_json(raw_text: str) -> dict:
     result["comment"] = cm.group(1) if cm else "Partial parse (regex)"
     return result
 
+
 async def judge_answer(query: str, response: str, sources: list, expected: str) -> dict:
     # Обрезаем ответ для экономии контекста судьи
     response_for_judge = response[:1500]
     if len(response) > 1500:
         response_for_judge += "... [обрезано]"
 
-    sources_str = "\n".join(
-        f"- {s.get('title', 'N/A')}" for s in (sources or [])
-    ) if sources else "(источники не найдены)"
+    # ЗАЩИТА: гарантируем, что sources это список, даже если API вернул некорректный тип
+    safe_sources = sources if isinstance(sources, list) else []
 
+    sources_str = "\n".join(
+        f"- {s.get('title', 'N/A')}" for s in safe_sources
+    ) if safe_sources else "(источники не найдены)"
+    print()
+    print(f"\n[DEBUG] query: {query[:60]}")
+    print(f"[DEBUG] response length: {len(response)}")
+    print(f"[DEBUG] sources count: {len(sources)}")
+    print(f"[DEBUG] response preview: {response[:200]}")
+    print()
     prompt = JUDGE_PROMPT.format(
         query=query,
         response=response_for_judge,
@@ -348,4 +363,4 @@ async def run_evaluation(max_questions: int = None):
 
 
 if __name__ == "__main__":
-    asyncio.run(run_evaluation(max_questions=3))
+    asyncio.run(run_evaluation(max_questions=15))

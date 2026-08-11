@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Optional  # Добавляем для type hints
 
 import chromadb
-import numpy as np
 
 from modules.chunker import semantic_chunking_vectors, query_vectorizing
 from modules.reader import DocumentReader
@@ -14,6 +13,7 @@ from modules.reader import DocumentReader
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).parent.parent
+PCA_PATH = "pca_model.pkl"
 
 client = None
 collection = None
@@ -21,51 +21,53 @@ collection = None
 reader = DocumentReader()
 
 
-def reduce_vector_dimensionality(vectors, target_dim=384):
-    """Уменьшает размерность эмбеддингов с помощью PCA, если это необходимо.
-    Если scikit-learn недоступен или векторы уже имеют оптимальную размерность, возвращает исходные данные.
+def reduce_vector_dimensionality(vectors, target_dim: int = 384):
+    """
+    Заглушка уменьшения размерности эмбеддингов.
 
+    PCA ОТКЛЮЧЁН намеренно.
+    Обучение PCA на каждом батче чанков (при синхронизации отдельного документа)
+    делает вектора из разных документов несопоставимыми — они оказываются
+    в разных линейных пространствах, и cosine similarity между ними теряет
+    физический смысл. Это ломает поиск в ChromaDB.
+
+    Размерность 768 (multilingual-e5-base) является стандартной и прекрасно
+    обрабатывается HNSW-индексом ChromaDB. Применять PCA имеет смысл только
+    в двух случаях:
+        1. PCA обучен ОДИН раз на всём корпусе документов и сохранён на диск.
+        2. У вас десятки миллионов векторов и реально не хватает RAM.
+    Если ни один из пунктов не применим — просто возвращаем векторы как есть.
     Args:
-        vectors: Список или массив numpy векторов.
-        target_dim: Целевая размерность после уменьшения.
+        vectors: Список или numpy-массив векторов эмбеддингов.
+        target_dim: Целевая размерность (параметр сохранён для совместимости
+                    сигнатуры, но не используется).
 
     Returns:
-        Векторы с уменьшенной или исходной размерностью.
+        Исходные векторы без изменений (numpy.ndarray или list).
     """
-    try:
-        if not vectors or len(vectors) == 0:
-            logger.debug("Пустой список векторов, пропускаем уменьшение размерности")
-            return vectors
-
-        # Определяем текущую размерность векторов
-        if isinstance(vectors[0], (list, tuple)):
-            current_dim = len(vectors[0])
-        else:
-            current_dim = vectors[0].shape[0] if hasattr(vectors[0], 'shape') else 0
-
-        if current_dim <= target_dim:
-            logger.debug("Размерность векторов (%d) <= целевой (%d), пропускаем PCA", current_dim, target_dim)
-            return vectors
-
-        logger.info("Уменьшение размерности векторов: %d → %d", current_dim, target_dim)
-
-        # Пытаемся использовать PCA для уменьшения размерности
-        try:
-            from sklearn.decomposition import PCA
-            vectors_array = np.array(vectors)
-            pca = PCA(n_components=target_dim)
-            reduced = pca.fit_transform(vectors_array)
-            logger.debug("PCA применён успешно, возвращено %d векторов", len(reduced))
-            return reduced.tolist()
-        except ImportError:
-            logger.warning("scikit-learn не установлен, пропускаем уменьшение размерности")
-            return vectors
-        except Exception as e:
-            logger.warning("Ошибка при применении PCA: %s", e)
-            return vectors
-    except Exception as e:
-        logger.exception("Непредвиденная ошибка в reduce_vector_dimensionality")
+    if vectors is None or (hasattr(vectors, "__len__") and len(vectors) == 0):
+        logger.debug("Пустой список векторов, нечего возвращать")
         return vectors
+
+    # Определяем размерность только для логов (без изменения данных)
+    try:
+        first = vectors[0]
+        if isinstance(first, (list, tuple)):
+            current_dim = len(first)
+        elif hasattr(first, "shape"):
+            current_dim = int(first.shape[0])
+        else:
+            current_dim = -1
+
+        logger.info(
+            "Векторы оставлены в исходной размерности: %d (PCA отключён, "
+            "target_dim=%d проигнорирован)",
+            current_dim, target_dim
+        )
+    except Exception as e:
+        logger.debug("Не удалось прочитать размерность векторов: %s", e)
+
+    return vectors
 
 
 def init_vectordb(path: str = "vectordb"):
@@ -214,11 +216,16 @@ def sync_document_version(
             from modules.hybrid_search import update_index
             logger.debug("Обновление гибридного (BM25) индекса...")
             update_index()
-            logger.info("Гибридный индекс обновлён")
+            from modules.hybrid_search import _bm25_cache
+            if _bm25_cache["index"] is not None:
+                logger.info("✅ Гибридный индекс обновлён успешно (%d документов)",
+                            len(_bm25_cache.get("ids", [])))
+            else:
+                logger.error("❌ update_index() отработал, но индекс всё ещё None!")
         except ImportError:
             logger.warning("Модуль hybrid_search не найден, обновление индекса пропущено")
         except Exception as e:
-            logger.warning("Ошибка обновления гибридного индекса: %s", e)
+            logger.error("Ошибка обновления гибридного индекса: %s", e, exc_info=True)
 
         logger.info("Синхронизация завершена: документ %d (версия %d), добавлено %d чанков",
                     document_id, version_id, len(chunks))

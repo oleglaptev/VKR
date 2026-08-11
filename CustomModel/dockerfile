@@ -5,7 +5,7 @@ COPY entrypoint.sh prep.sh /app/
 RUN sed -i 's/\r$//' /app/entrypoint.sh /app/prep.sh && \
     chmod +x /app/entrypoint.sh /app/prep.sh
 
-ENV LLM_MODEL=qwen3:4b
+ENV LLM_MODEL=qwen3:1.7b
 # ENV LLM_DRAFT_MODEL=qwen2.5:0.5b  # Раскомментируйте, когда DRAFT заработает
 ENV OLLAMA_HOST=0.0.0.0:11434
 

@@ -1,3 +1,4 @@
+#RAG/.dockerignore
 # Исключаем кеш моделей и большие артефакты из build context
 models_cache/
 *.safetensors

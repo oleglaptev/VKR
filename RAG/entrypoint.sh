@@ -61,4 +61,4 @@ PYTHON_SCRIPT
 
 # Запускаем основное приложение
 echo "[RAG] Starting uvicorn server..."
-exec uvicorn --host 0.0.0.0 --port 9000 --reload --forwarded-allow-ips "*" main:app
+exec uvicorn --host 0.0.0.0 --port 9000 --workers 2 --forwarded-allow-ips "*" main:app

@@ -486,7 +486,6 @@ class LLMQueue:
                     "context": request.context or [],
                     "personal_data": request.personal_data or {},
                     "employee_directory": request.personal_data.get("directory", []),
-                    # Backend должен передать список сюда, либо используйте отдельное поле
                     "user_role": (request.personal_data or {}).get("role", "employee"),
                     "enable_thinking": request.enable_thinking,
                     "classification": "",
@@ -497,7 +496,8 @@ class LLMQueue:
                     "final_response": "",
                     "sources": [],
                     "trace_id": request.id,
-                    "_start_time": time.time()
+                    "_start_time": time.time(),
+                    "_retry_reason": None,
                 }
 
                 try:
@@ -517,23 +517,38 @@ class LLMQueue:
 
                         # 🏁 Ловим завершение генерации
                         elif event["event"] == "on_chain_end":
-                            # Собираем данные из узлов по мере их завершения
                             output = event["data"].get("output", {})
+                            event_name = event["name"]
 
-                            if event["name"] == "generate":
+                            # 1. Response всегда берём из generate (там финальный текст)
+                            if event_name == "generate":
                                 final_resp = output.get("final_response")
                                 if final_resp:
                                     request.response = final_resp
+
+                            # 2. Sources: страхуемся от перезаписи ретраем.
+                            #    Ловим из generate (в нём есть поле sources из state) и из fetch (где они формируются).
+                            #    Сохраняем ПЕРВЫЙ непустой sources в _first_sources — он гарантированно не будет затёрт.
+                            if event_name in ("generate", "fetch"):
                                 out_sources = output.get("sources") or []
-                                if out_sources and not request.sources:
+                                if out_sources:
+                                    if not getattr(request, "_first_sources", None):
+                                        request._first_sources = out_sources  # запоминаем навсегда
+                                    # В request.sources кладём либо текущие (если непустые), либо первый сохранённый
                                     request.sources = out_sources
+                                elif getattr(request, "_first_sources", None):
+                                    # Текущий sources пуст (например, после ретрая), но у нас есть первый — используем его
+                                    request.sources = request._first_sources
+
+                            # 3. Чанки для метрик (первый непустой)
+                            if event_name == "generate":
                                 out_chunks = output.get("chunks") or []
                                 if out_chunks and not getattr(request, "_chunks", None):
                                     request._chunks = out_chunks
-                            # ✅ ВАЖНО: прерываемся ТОЛЬКО после log_metrics (гарантия записи метрик)
-                            if event["name"] == "log_metrics":
-                                break
 
+                            # 4. Завершаем ТОЛЬКО после log_metrics — гарантия записи метрик
+                            if event_name == "log_metrics":
+                                break
                     # 4. Финализация
                     if not request.cancelled:
                         print(f"[Queue] Запрос {request.id[:8]} выполнен успешно", flush=True)

@@ -4,13 +4,13 @@ import logging
 import time
 from typing import Optional, List
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from agent.graph import get_rag_graph
-from modules.auth import validate_service_token
 from modules.llm_queue import get_llm_queue, init_llm_queue, is_simple_query
+from modules.auth import require_service_token, validate_service_token
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,6 @@ class QueryRequest(BaseModel):
     query: str
     context: Optional[List[ContextMessage]] = None
     personal_data: Optional[PersonalData] = None  # Персональные данные пользователя
-    service_token: Optional[str] = None  # Токен для Backend service-to-service auth (опционально)
     enable_thinking: bool = False  # Режим "thinking" для Qwen3
     employee_directory: Optional[List[PersonalData]] = None
 
@@ -50,7 +49,9 @@ class QueryRequest(BaseModel):
 # Эндпоинты
 
 @router.post("/answer/queue")
-async def queue_answer(request: QueryRequest):
+async def queue_answer(request: QueryRequest,
+    token: str = Depends(require_service_token)
+                       ):
     """Добавить запрос в очередь для асинхронной обработки LLM (параметры: request с service_token; возвращает: request_id).
     Pipeline:
     1. Валидация service_token в JSON (если RAG_SERVICE_TOKEN установлен в env)
@@ -62,8 +63,8 @@ async def queue_answer(request: QueryRequest):
     - GET /rag/answer/queue/{request_id}: получить результат
     """
     # Валидируем service token
-    validate_service_token(request.service_token)
-    print(f"[API] Получен запрос в очередь: '{request.query[:50]}...'", flush=True)
+    validate_service_token(token)
+    print(f"[API] Получен запрос: '{request.query[:50]}...'", flush=True)
     
     try:
         llm_queue = get_llm_queue()

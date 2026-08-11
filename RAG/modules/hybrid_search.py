@@ -83,9 +83,16 @@ def update_index():
     # Извлекаем документы и метаданные из Chroma
     logger.debug("Извлечение документов из коллекции Chroma...")
     data = collection.get(include=["documents", "metadatas"])
+    total_ids = len(data.get("ids", []))
+    logger.info("📊 В коллекции Chroma: %d чанков", total_ids)
+    if total_ids > 0:
+        # Показываем распределение по is_latest
+        latest_count = sum(1 for m in data.get("metadatas", []) if m and m.get("is_latest"))
+        logger.info("📊 Из них с is_latest=True: %d", latest_count)
 
     if not data.get("ids"):
-        logger.warning("Коллекция пуста, очищаем BM25-кэш")
+        logger.warning("Коллекция пуста, очищаем BM25-кэш. "
+                       "Документы будут проиндексированы после sync.")
         _bm25_cache["index"] = None
         _bm25_cache["ids"] = []
         _bm25_cache["corpus"] = []
@@ -116,27 +123,31 @@ def update_index():
 
 
 async def hybrid_search(query: str, top_k: int = 5, user_role: str = "employee") -> List[Dict[str, Any]]:
-    """Гибридный поиск с использованием Reciprocal Rank Fusion (RRF).
-    Комбинирует семантический поиск (Chroma) и ключевой поиск (BM25),
-    нормализует ранги и возвращает top-k релевантных фрагментов.
-
-    Args:
-        query: Поисковый запрос.
-        top_k: Количество возвращаемых результатов.
-        user_role: Роль пользователя для фильтрации доступа.
-
-    Returns:
-        Список словарей с документами, метаданными и дистанцией.
-    """
     from modules.db_utility import search as semantic_search, init_vectordb
-
     logger.debug("Запуск гибридного поиска: запрос='%s...', top_k=%d, роль=%s",
-                query[:50], top_k, user_role)
-
+                 query[:50], top_k, user_role)
     init_vectordb()
 
-    # Асинхронная загрузка индекса (запускаем, но не ждём — индекс может быть уже в памяти)
-    await _load_async()
+    # ✅ НОВОЕ: ленивая инициализация BM25
+    # Если индекс пустой, но в коллекции есть документы — строим его на лету
+    if _bm25_cache["index"] is None:
+        logger.warning("⚠️ BM25-индекс не в памяти, пытаемся восстановить...")
+        # Сначала пробуем загрузить из файла
+        await _load_async()
+
+        # Если всё равно пусто — перестраиваем из Chroma
+        if _bm25_cache["index"] is None:
+            try:
+                logger.info("🔄 Запуск per-request rebuild BM25-индекса...")
+                update_index()
+                if _bm25_cache["index"] is not None:
+                    logger.info("✅ BM25-индекс успешно восстановлен на лету")
+                else:
+                    logger.warning("❌ BM25-индекс не удалось построить (коллекция, вероятно, пуста)")
+            except Exception as e:
+                logger.error("Ошибка при rebuild BM25: %s", e, exc_info=True)
+    else:
+        logger.debug("BM25-индекс в памяти: %d документов", len(_bm25_cache.get("ids", [])))
 
     k_rrf = 60
     search_depth = min(top_k * 2, 12)

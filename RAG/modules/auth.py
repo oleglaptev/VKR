@@ -1,26 +1,46 @@
-# RAG / modules / auth.py
-"""Модуль авторизации для RAG API"""
 import os
+import hmac
+from fastapi import HTTPException, Header, Depends
 
-from fastapi import HTTPException
 
-
-def validate_service_token(service_token: str):
-    """Валидирует service_token для аутентификации между сервисами (service-to-service).
-
-    Проверяет переданный токен на соответствие значению переменной окружения RAG_SERVICE_TOKEN.
-    Если переменная окружения не задана, возвращает ошибку конфигурации (500).
-    Если токен не совпадает, возвращает ошибку доступа (403).
+def validate_service_token(service_token: str) -> bool:
+    """
+    Валидирует service_token через HMAC-сравнение (timing-safe).
 
     Args:
-        service_token: Токен, переданный в заголовке запроса.
+        service_token: Токен из заголовка X-Service-Token
 
     Raises:
-        HTTPException: 500, если RAG_SERVICE_TOKEN не настроен.
-        HTTPException: 403, если переданный токен не совпадает с ожидаемым.
+        HTTPException: 500 если токен не настроен, 403 если неверный
     """
-    expected_token = os.getenv("RAG_SERVICE_TOKEN")  # Получаем эталонный токен из переменных окружения
+    expected_token = os.getenv("RAG_SERVICE_TOKEN")
     if not expected_token:
-        raise HTTPException(status_code=500, detail="RAG_SERVICE_TOKEN not configured")
-    if service_token != expected_token:
-        raise HTTPException(status_code=403, detail="Invalid service token")
+        raise HTTPException(
+            status_code=500,
+            detail="RAG_SERVICE_TOKEN not configured in environment"
+        )
+
+    # hmac.compare_digest сравнивает за константное время
+    # независимо от позиции первого несовпадения
+    if not hmac.compare_digest(service_token, expected_token):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid service token"
+        )
+    return True
+
+
+# Dependency для FastAPI endpoints
+async def require_service_token(
+        x_service_token: str = Header(..., alias="X-Service-Token")
+) -> str:
+    """
+    FastAPI dependency для автоматической валидации токена в заголовке.
+
+    Использование в endpoint:
+        @router.post("/endpoint")
+        async def endpoint(token: str = Depends(require_service_token)):
+            # token уже проверен
+    """
+    validate_service_token(x_service_token)
+    return x_service_token

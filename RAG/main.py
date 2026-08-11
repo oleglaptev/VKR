@@ -15,11 +15,22 @@ from modules.llm_queue import get_llm_queue, init_llm_queue
 # ═══════════════════════════════════════════════════════════════
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+# Валидация уровня
+valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+if LOG_LEVEL not in valid_levels:
+    print(f"Неверный LOG_LEVEL '{LOG_LEVEL}', используется INFO", file=sys.stderr)
+    LOG_LEVEL = "INFO"
+
 logging.basicConfig(
-    level=logging.DEBUG,  # В продакшене обычно INFO
+    level=getattr(logging, LOG_LEVEL),
     format="%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s",
     handlers=[logging.StreamHandler(sys.stdout)]
 )
+
+logger = logging.getLogger(__name__)
+logger.info(f"Уровень логирования: {LOG_LEVEL}")
 
 def is_ollama_running(host: str = "localhost", port: int = 11434) -> bool:
     """Проверяет, запущена ли Ollama на заданном хосте/порте."""

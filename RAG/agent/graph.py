@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+import re
 from typing import TypedDict, List, Dict, Any, Optional
 
 from langgraph.graph import StateGraph, END, START
@@ -18,6 +19,17 @@ logger = logging.getLogger(__name__)
 #Async-клиент для LangGraph
 async_client = AsyncOpenAI(base_url=f"{settings.LLM_BASE_URL}/v1", api_key=settings.LLM_API_KEY)
 
+
+GRAMMAR_ERROR_PATTERNS = [
+    # Падежные несогласования (Государственному Думе → Государственной Думе)
+    r"(?i)Государственному\s+Думе",
+    r"(?i)Совету\s+Федераци",  # "Согласно Совету Федераци" вместо "Федерации"
+    r"(?i)согласно\s+\S+му\s+(Российской|Государственной)",  # "согласно ...му Российской"
+    # Повторы слов ("принят принят", "указана указана")
+    r"\b(\w+)\s+\1\b",
+    # Неправильные окончания при цитировании
+    r"(?i)Трудового кодекса(?:м|ов)\s+Российской\s+Федераци(?:й|е|ю)",
+]
 
 
 class AgentState(TypedDict):
@@ -50,18 +62,21 @@ class AgentState(TypedDict):
     final_response: str
     sources: List[Dict[str, Any]]
 
-    retrieval_latency_ms: float = 0.0
-    generation_latency_ms: float = 0.0
+    retrieval_latency_ms: float
+    generation_latency_ms: float
 
-    employee_directory: Optional[List[Dict[str, Any]]] = None
-    rewritten_query: Optional[str] = None
-    retry_count: int = 0
-    validation_passed: bool = False
+    employee_directory: Optional[List[Dict[str, Any]]]
+    rewritten_query: Optional[str]
+    retry_count: int
+    validation_passed: bool
     trace_id: str
-    _start_time: float = 0.0
-    _retrieval_start: float = 0.0
-    _generation_start: float = 0.0
-    need_clarification: bool = False
+    _start_time: float
+    _retrieval_start: float
+    _generation_start: float
+    need_clarification: bool
+    _retry_reason: Optional[str]
+    next_step: Optional[str]
+
 
 
 
@@ -74,33 +89,45 @@ def _is_simple_query(q: str) -> bool:
 
 async def rewrite_query(state: AgentState) -> dict:
     """
-    Перефразирует запрос через LLM для улучшения качества поиска (только для kb_search/overview).
-    Возвращает оригинал, если классификация не требует поиска или если LLM недоступен.
+    Перефразирует запрос через LLM для улучшения качества поиска.
+    Содержит защиты от того, что LLM начнёт отвечать на вопрос вместо его перефразирования.
     """
     cls = state["classification"]
     if cls not in ("kb_search", "overview"):
-        return {"rewritten_query": state["query"]}  # Пропускаем приветствия/личные запросы
+        return {"rewritten_query": state["query"]}
+
+    # ЗАЩИТА 1: Если запрос уже содержит чёткие мартеры фактологии, перефразирование часто вредит.
+    # Оставляем оригинал, он лучше работает для векторного поиска.
+    factual_markers = ["когда", "сколько", "дата", "принят", "статья", "пункт", "тк рф", "трудовой кодекс"]
+    if any(marker in state["query"].lower() for marker in factual_markers):
+        return {"rewritten_query": state["query"]}
 
     prompt = (
-        f"Перефразируй следующий вопрос сотрудника для более точного поиска в HR-базе знаний. "
-        f"Верни ТОЛЬКО перефразированный текст без пояснений, кавычек или лишних слов.\n\n"
+        f"Сформулируй краткий поисковый запрос (1-2 ключевые фразы) для поиска в базе знаний по следующему вопросу. "
+        f"КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО отвечать на вопрос или добавлять объяснения. "
+        f"Верни ТОЛЬКО ключевые слова. "
         f"Исходный вопрос: {state['query']}"
     )
-
     try:
         resp = await async_client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=64,
-            extra_body={"options": {"num_predict": 64, "num_ctx": 1024}}
+            temperature=0.1,  # Понижаем температуру для строгости
+            max_tokens=32,  # Ограничиваем длину, чтобы модель не успела "ответить"
+            extra_body={"options": {"num_predict": 32, "num_ctx": 512}}
         )
         rewritten = resp.choices[0].message.content.strip()
+
+        # ЗАЩИТА 2: Если LLM всё же сгенерировала длинный текст (ответ), откатываемся к оригиналу
+        if len(rewritten) > len(state["query"]) + 15 or "?" not in state["query"] and len(rewritten) > 40:
+            logger.warning("Rewrite слишком длинный или является ответом, используем оригинал: '%s'", rewritten[:50])
+            return {"rewritten_query": state["query"]}
+
         logger.info("Запрос перефразирован: '%s' → '%s'", state["query"], rewritten)
-        return {"rewritten_query": rewritten if rewritten != "" else state["query"]}
+        return {"rewritten_query": rewritten if rewritten else state["query"]}
     except Exception:
         logger.warning("Перефразирование пропущено (использован оригинал)")
-        return {"rewritten_query": state["query"]}  # Фоллбэк на оригинал
+        return {"rewritten_query": state["query"]}
 
 
 def _is_personal(q: str) -> bool:
@@ -128,6 +155,39 @@ def _is_overview(q: str) -> bool:
     return any(p in q.lower() for p in ['расскажи про', 'содержание', 'опиши документ',
                                         'в общих чертах'])
 
+def _has_grammar_issues(text: str) -> bool:
+    """Проверяет текст на явные грамматические ошибки, характерные для малых LLM."""
+    for pattern in GRAMMAR_ERROR_PATTERNS:
+        if re.search(pattern, text):
+            logger.warning("Обнаружена грамматическая ошибка по паттерну: %s", pattern)
+            return True
+    return False
+
+
+def _has_quality_issues(text: str) -> dict:
+    """Комплексная проверка качества ответа."""
+    issues = {
+        "grammar": _has_grammar_issues(text),
+        "too_short": len(text) < 50,
+        "repetitive": False,
+        "no_substance": False,
+    }
+
+    # Проверка на повторяющиеся предложения
+    sentences = [s.strip() for s in re.split(r'[.!?]\s+', text) if len(s.strip()) > 15]
+    if len(sentences) >= 2:
+        for i in range(len(sentences) - 1):
+            if sentences[i].lower() == sentences[i + 1].lower():
+                issues["repetitive"] = True
+                break
+
+    # Ответ без содержания
+    words = re.findall(r'\w+', text)
+    unique_words = set(words)
+    if len(words) > 10 and len(unique_words) / len(words) < 0.4:
+        issues["no_substance"] = True
+
+    return issues
 
 def classify_query(state: AgentState) -> dict:
     """Классифицирует запрос пользователя по ключевым словам и возвращает категорию.
@@ -154,57 +214,68 @@ def route_after_classify(state: AgentState) -> str:
         return "rewrite"         # Поиск в БЗ → сначала перефразирование
     return "fetch"               # personal, employee_lookup → сразу в fetch
 
+
 async def fetch_context(state: AgentState) -> dict:
-    """Извлекает контекст в зависимости от классификации запроса.
-    Асинхронно выполняет поиск в БЗ или получение списка документов,
-    формирует списки чанков и уникальных источников.
-    """
+    """Извлекает контекст в зависимости от классификации запроса."""
     state["_retrieval_start"] = time.time()
     cls = state["classification"]
-    chunks, docs = [], []
 
+    # 1. Поиск по базе знаний или обзор документа
     if cls in ("overview", "kb_search"):
         top_k = 10 if cls == "overview" else 5
-        chunks = await hybrid_search(state.get("rewritten_query", state["query"]),
-                                     top_k=top_k, user_role=state["user_role"])
-        unique = {}
+        chunks = await hybrid_search(
+            state.get("rewritten_query", state["query"]),
+            top_k=top_k,
+            user_role=state["user_role"]
+        )
+
+        # ✅ ИСПРАВЛЕНИЕ: корректно собираем и возвращаем уникальные источники
+        unique_sources = {}
         for c in chunks:
             doc_id = c["metadata"].get("document_id")
-            if doc_id not in unique:
-                unique[doc_id] = c["metadata"]
-        logger.info("Контекст загружен. Чанков: %d, Док.: %d", len(chunks), len(docs))
-        # ✅ Пустой результат → идём во fallback, а не возвращаемся сразу
+            if doc_id not in unique_sources:
+                unique_sources[doc_id] = c["metadata"]
+
+        logger.info("Контекст загружен. Чанков: %d, Источников: %d", len(chunks), len(unique_sources))
+        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
+
         if not chunks:
             logger.warning("Поиск не вернул результатов для запроса: %s",
                            state.get("rewritten_query", state["query"])[:50])
-            retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
             return {
-                "chunks": [], "sources": [], "available_documents": [],
+                "chunks": [],
+                "sources": [],
+                "available_documents": [],
                 "need_clarification": True,
-                "retrieval_latency_ms": retrieval_ms}
+                "retrieval_latency_ms": retrieval_ms
+            }
 
+        # ✅ ВОЗВРАЩАЕМ И ЧАНКИ, И ИСТОЧНИКИ
+        return {
+            "chunks": chunks,
+            "sources": list(unique_sources.values()),
+            "available_documents": [],
+            "retrieval_latency_ms": retrieval_ms
+        }
+
+    # 2. Запрос списка документов
     elif cls == "doc_list":
         docs = await asyncio.to_thread(get_available_documents, user_role=state["user_role"])
         logger.info("Получен список документов: %d шт.", len(docs))
         retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
-        return {"available_documents": docs, "retrieval_latency_ms": retrieval_ms}
-
-    # Fallback: если поиск не дал результатов, пробуем расширенный поиск или помечаем статус
-    if cls in ("kb_search", "overview") and not chunks:
-        logger.warning("Поиск не вернул результатов для запроса: %s", state.get("rewritten_query", state["query"])[:50])
-        # Попробуем увеличить top_k или вернуть флаг для уточнения
-        retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
         return {
-            "chunks": [],
-            "sources": [],
-            "available_documents": [],
-            "need_clarification": True,
+            "available_documents": docs,
             "retrieval_latency_ms": retrieval_ms
         }
-    # Для остальных классификаций (personal, employee_lookup, greeting)
+
+    # 3. Остальные классификации (personal, greeting, employee_lookup)
     retrieval_ms = (time.time() - state["_retrieval_start"]) * 1000
-    return {"chunks": chunks, "sources": [], "available_documents": [],
-            "retrieval_latency_ms": retrieval_ms}
+    return {
+        "chunks": [],
+        "sources": [],
+        "available_documents": [],
+        "retrieval_latency_ms": retrieval_ms
+    }
 
 
 def format_prompt(state: AgentState) -> dict:
@@ -259,9 +330,40 @@ def format_prompt(state: AgentState) -> dict:
             text = c["document"][:1200]
             context_text += f"[{title}]: {text}\n---\n"
         messages.append({"role": "user", "content": context_text})
+    if not state["chunks"] and cls in ("kb_search", "overview"):
+        messages.append({
+            "role": "user",
+            "content": "⚠️ ВНИМАНИЕ: Поиск в базе знаний не дал результатов. Не используй свои общие знания. Ответь, что информации нет, и направь в HR."
+        })
+    retry_reason = state.get("_retry_reason")
+    if retry_reason:
+        correction_hints = {
+            "grammar": (
+                "⚠️ ПРЕДЫДУЩИЙ ОТВЕТ СОДЕРЖАЛ ГРАММАТИЧЕСКИЕ ОШИБКИ (несогласованные падежи). "
+                "ИСПРАВЛЕНИЕ: цитируй названия документов и государственных органов ДОСЛОВНО, "
+                "как они написаны в источниках. НЕ СКЛОНЯЙ их. "
+                "Пример: правильно 'Согласно Государственной Думе', НЕ 'Согласно Государственному Думе'."
+            ),
+            "too_short": (
+                "⚠️ ПРЕДЫДУЩИЙ ОТВЕТ БЫЛ СЛИШКОМ КОРОТКИМ. Дай развёрнутый ответ (3-5 предложений), "
+                "включи цитату из документа и краткое пояснение."
+            ),
+            "repetitive": (
+                "⚠️ ПРЕДЫДУЩИЙ ОТВЕТ СОДЕРЖАЛ ПОВТОРЫ. Перефразируй и убери дублирование."
+            ),
+            "no_sources": (
+                "⚠️ В ПРЕДЫДУЩЕМ ОТВЕТЕ НЕ БЫЛО ССЫЛОК НА ИСТОЧНИКИ. Обязательно укажи "
+                "название документа в формате: **Название документа**."
+            ),
+        }
+        hint = correction_hints.get(retry_reason, "")
+        if hint:
+            messages.append({"role": "user", "content": hint})
+            logger.info("📝 Добавлена корректирующая подсказка: %s", retry_reason)
 
     messages.append({"role": "user", "content": state["query"]})
-    logger.info("Промпт собран: %d сообщений, режим: %s", len(messages), state['classification'])
+    logger.info("Промпт собран: %d сообщений, режим=%s, retry=%s",
+                len(messages), cls, retry_reason)
     return {"llm_messages": messages}
 
 
@@ -319,24 +421,57 @@ async def generate_response(state: AgentState) -> dict:
 
 
 def validate_response(state: AgentState) -> dict:
-    """Проверяет качество ответа и решает: принять, повторить поиск или завершить."""
+    """Проверяет качество ответа и решает: принять, повторить или завершить."""
     cls = state["classification"]
     retry = state.get("retry_count", 0)
     resp = state.get("final_response", "").strip()
-
-    # Критерии валидации
     has_sources = bool(state.get("sources"))
-    is_too_short = len(resp) < 50
-    is_vague = any(p in resp.lower() for p in ["не могу ответить", "нет информации", "обратитесь в hr"])
 
-    # Если это поиск по БЗ и ответ слабый + есть лимит ретраев
-    if cls in ("kb_search", "overview") and (is_too_short or is_vague or not has_sources):
-        if retry < 2:
-            return {"retry_count": retry + 1, "next_step": "rewrite"}
-        else:
-            return {"validation_passed": True, "next_step": "__end__"}
-    logger.debug("Ответ прошёл валидацию")
-    return {"validation_passed": True, "next_step": "__end__"}
+    # Вежливый отказ — всегда ОК
+    is_refusal = any(p in resp.lower() for p in [
+        "в базе знаний нет", "обратитесь в hr",
+        "информация о вас не загружена", "нет доступа"
+    ])
+    if is_refusal:
+        logger.debug("Ответ — вежливый отказ, пропускаем валидацию")
+        return {"validation_passed": True, "next_step": "__end__", "_retry_reason": None}
+
+    # Проверяем качество
+    quality = _has_quality_issues(resp)
+
+    # ✅ НОВОЕ: условия для ретрая (расширенные)
+    should_retry = False
+    retry_reason = ""
+
+    if cls in ("kb_search", "overview"):
+        # 1. Ответ пустой или слишком короткий
+        if quality["too_short"]:
+            should_retry = True
+            retry_reason = "too_short"
+        # 2. Нет источников (только в первом проходе, чтобы не зацикливаться)
+        elif not has_sources and retry == 0:
+            should_retry = True
+            retry_reason = "no_sources"
+        # 3. Грамматические ошибки (всего 1 попытка исправить)
+        elif quality["grammar"] and retry < 1:
+            should_retry = True
+            retry_reason = "grammar"
+        # 4. Повторы слов
+        elif quality["repetitive"] and retry < 1:
+            should_retry = True
+            retry_reason = "repetitive"
+
+    if should_retry and retry < 2:
+        logger.info(
+            "Ответ требует ретрая #%d (причина: %s). Длина=%d, sources=%d",
+            retry + 1, retry_reason, len(resp), len(state.get("sources", []))
+        )
+        # ✅ КЛЮЧЕВОЕ: добавляем подсказку в состояние, чтобы следующий промпт был строже
+        state["_retry_reason"] = retry_reason
+        return {"retry_count": retry + 1, "next_step": "rewrite"}
+
+    logger.debug("Ответ прошёл валидацию (retry=%d, issues=%s)", retry, quality)
+    return {"validation_passed": True, "next_step": "__end__", "_retry_reason": None, }
 
 
 def route_after_validate(state: AgentState) -> str:
@@ -364,7 +499,6 @@ def build_rag_graph():
 
     # Линейный старт
     builder.add_edge(START, "classify")
-    builder.add_edge("generate", "validate")
 
     # Условные ветки после классификации
     builder.add_conditional_edges(

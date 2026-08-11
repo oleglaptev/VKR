@@ -58,6 +58,7 @@ env/
 .env
 .env.local
 .env.*.local
+.env.production
 
 # Database
 *.db
@@ -80,3 +81,9 @@ vectordb/
 *.tmp
 *.temp
 .cache/
+
+
+# Никогда не коммитить секреты
+*.key
+*.pem
+secrets/
